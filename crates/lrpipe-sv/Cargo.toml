@@ -1,6 +1,6 @@
 [package]
 name = "lrpipe-sv"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.91"
 description = "Fast structural variant calling from long reads (Sniffles2 port)"

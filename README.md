@@ -153,15 +153,23 @@ The release bundle contains:
 - bonefish 0.5.2, the aligner used for unaligned reads
 - the licences of every component compiled in
 
-Clair3's models are either fetched by `lrpipe setup` or downloaded separately from the release,
-as `lrpipe-VERSION-models.tar.gz` (167 MB). **ONT's models are licensed for research use with
+Clair3's models are either fetched by `lrpipe setup` or available in the
+[separate model archive from v0.3.0](https://github.com/DylanCosto/lrpipe/releases/tag/v0.3.0) (167 MB). **ONT's models are licensed for research use with
 Nanopore data only.**
 
 `lrpipe setup` writes a site configuration for GRCh38, CHM13 or GRCh37. With `--offline`, it
 prints the downloads for a machine without internet access instead
 ([`lrpipe/`](https://github.com/DylanCosto/lrpipe/tree/main/crates/lrpipe#setting-up)).
 
-To build from source, you need Rust 1.91 or later and a C compiler:
+To install just the `lrpipe` command from the GitHub tag, use Rust 1.91 or later
+and a C compiler. This does not install bonefish or the standalone tools.
+
+```bash
+cargo install --locked --git https://github.com/DylanCosto/lrpipe --tag v0.3.1 lrpipe
+lrpipe --version
+```
+
+To build from a source checkout with the same prerequisites:
 
 ```bash
 cargo build --release                         # with NVIDIA GPU support
