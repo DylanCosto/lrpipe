@@ -75,17 +75,23 @@ if [[ -e $NVRTC_ENV/lib/libnvrtc.so.12 ]]; then
 else
   skip "GPU tests" "no NVRTC at $NVRTC_ENV (set NVRTC_ENV)"
 fi
-# Exported for lrpipe's test of several --reads too, which compares their SNVs where it is there.
-export SNV_MODEL=${SNV_MODEL:-/data2/bioinformatics/envs/clair3-t213/bin/models/r1041_e82_400bps_sup_v500}
+# Model-dependent tests check whether SNV_MODEL is set. Only export the local
+# fallback when it exists. An explicit path must still fail if it is invalid.
+model_dir=${SNV_MODEL:-/data2/bioinformatics/envs/clair3-t213/bin/models/r1041_e82_400bps_sup_v500}
+if [[ -n ${SNV_MODEL:-} || -f "$model_dir/pileup.pt" ]]; then
+  export SNV_MODEL="$model_dir"
+else
+  unset SNV_MODEL
+fi
 check tests cargo test --locked --workspace --release
 check "snv-infer tests without GPU" cargo test --locked --release -p snv-infer --no-default-features
 snv_parity() {
   cargo build --locked --release -p lrpipe && crates/lrpipe-snv/ci/parity.sh "target/release/lrpipe snv" "$SNV_MODEL"
 }
-if [[ -e $SNV_MODEL/pileup.pt ]]; then
+if [[ -f "$model_dir/pileup.pt" ]]; then
   check "lrpipe-snv parity" snv_parity
 else
-  skip "lrpipe-snv parity" "no model at $SNV_MODEL (set SNV_MODEL)"
+  skip "lrpipe-snv parity" "no model at $model_dir (set SNV_MODEL)"
 fi
 WHATSHAP_ENV=${WHATSHAP_ENV:-/data2/bioinformatics/envs/clair3-t213}
 WHATSHAP_SRC=${WHATSHAP_SRC:-/data2/bioinformatics/github-work/whatshap-audit-2026-10-25/upstream}
