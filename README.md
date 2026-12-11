@@ -11,8 +11,11 @@ From one sample's PacBio HiFi or Oxford Nanopore reads, aligned or unaligned, on
 phased SNVs and indels, structural variants, copy-number variants and loss of heterozygosity,
 tandem repeats, read depth and CpG methylation.
 
-**A whole human genome in 10 minutes, against 1 h 44 min for the original tools run one after
-another** (HG002 HiFi, 16 threads, one consumer GPU; [Benchmarks](#benchmarks)).
+**Historical benchmark.** On 4 November 2026, build `b00fa56` processed an already
+aligned 39 GB HG002 HiFi BAM in 10 min 2 s on 16 threads and one RTX 5060 Ti.
+This timing excludes alignment. The input lacked base-modification tags, so the CpG
+tables were empty. See the [measurement notes](https://github.com/DylanCosto/lrpipe/blob/main/BENCHMARKS.md#haplotagging)
+and [version details](#benchmarks).
 
 lrpipe is built on three companion projects, also in Rust:
 
@@ -27,17 +30,20 @@ lrpipe is built on three companion projects, also in Rust:
 
 Download the Linux x86-64 bundle from the
 [latest release](https://github.com/DylanCosto/lrpipe/releases/latest). It needs glibc 2.28 or
-later, and nothing else installed.
+later. The archive contains the executables. Setup also needs storage for reference files,
+models and catalogues. Review the [model licence terms](#install) before accepting them.
+Use a directory you can write to. Replace the example input with your own file.
 
 ```bash
 tar -xzf lrpipe-0.3.0-x86_64-linux.tar.gz
-export PATH=$PWD/lrpipe-0.3.0-x86_64-linux/bin:$PATH
+export PATH="$PWD/lrpipe-0.3.0-x86_64-linux/bin:$PATH"
+lrpipe --version
 
-# Once: reference, Clair3 models and catalogues; writes /ref/lrpipe/site.toml
-lrpipe setup --genome GRCh38 --platform ont,hifi --dir /ref/lrpipe --accept-licences
+# Once: reference, Clair3 models and catalogues; writes "$HOME/lrpipe-data/site.toml"
+lrpipe setup --genome GRCh38 --platform ont,hifi --dir "$HOME/lrpipe-data" --accept-licences
 
 # Per sample
-lrpipe run --config /ref/lrpipe/site.toml --reads HG002.bam --sample HG002 \
+lrpipe run --config "$HOME/lrpipe-data/site.toml" --reads HG002.bam --sample HG002 \
   --platform hifi --output hg002
 ```
 
@@ -45,13 +51,13 @@ lrpipe run --config /ref/lrpipe/site.toml --reads HG002.bam --sample HG002 \
 
 | Command | Reimplements | Agreement with the original on whole genomes |
 |---|---|---|
-| [`lrpipe snv`](crates/lrpipe-snv) | Clair3 2.0.3 | 99.98% of PASS calls (CPU); 99.78% with `--approximate` |
-| [`lrpipe sv`](crates/lrpipe-sv) | Sniffles 2.8.1 | identical records, except for Sniffles2 bugs fixed on purpose |
-| [`lrpipe cnv`](crates/lrpipe-cnv) | Spectre 0.2.1 | identical VCF and BED |
-| [`lrpipe tr`](crates/lrpipe-tr) | none (own method; compared with TRGT 5.1.0) | see Accuracy |
-| [`lrpipe depth`](crates/lrpipe-depth) | mosdepth 0.3.14 | identical output |
-| [`lrpipe methyl`](crates/lrpipe-methyl) | modkit 0.6.4 `pileup`; pb-CpG-tools 3.0.0 | identical bedMethyl; identical CpG records |
-| [`lrpipe phase`](crates/lrpipe-phase) | WhatsHap 2.8 | identical VCFs, read lists and haplotags |
+| [`lrpipe snv`](https://github.com/DylanCosto/lrpipe/tree/main/crates/lrpipe-snv) | Clair3 2.0.3 | 99.98% of PASS calls (CPU); 99.78% with `--approximate` |
+| [`lrpipe sv`](https://github.com/DylanCosto/lrpipe/tree/main/crates/lrpipe-sv) | Sniffles 2.8.1 | identical records, except for Sniffles2 bugs fixed on purpose |
+| [`lrpipe cnv`](https://github.com/DylanCosto/lrpipe/tree/main/crates/lrpipe-cnv) | Spectre 0.2.1 | identical VCF and BED |
+| [`lrpipe tr`](https://github.com/DylanCosto/lrpipe/tree/main/crates/lrpipe-tr) | none (own method; compared with TRGT 5.1.0) | see Accuracy |
+| [`lrpipe depth`](https://github.com/DylanCosto/lrpipe/tree/main/crates/lrpipe-depth) | mosdepth 0.3.14 | identical output |
+| [`lrpipe methyl`](https://github.com/DylanCosto/lrpipe/tree/main/crates/lrpipe-methyl) | modkit 0.6.4 `pileup`; pb-CpG-tools 3.0.0 | identical bedMethyl; identical CpG records |
+| [`lrpipe phase`](https://github.com/DylanCosto/lrpipe/tree/main/crates/lrpipe-phase) | WhatsHap 2.8 | identical VCFs, read lists and haplotags |
 
 Each command accepts the original tool's arguments and is also built as a standalone binary
 (`lrpipe-snv`, `lrpipe-sv`, ...). Each directory's README describes its parity tests and the
@@ -61,7 +67,7 @@ deviations from the original, and why each was made.
 
 **Setup.** All runs used an Intel Core i5-12600K (16 threads), 31 GB of RAM, an NVIDIA RTX 5060
 Ti (16 GB) and inputs on NVMe. Wall time and peak memory are from `/usr/bin/time -v`.
-[BENCHMARKS.md](BENCHMARKS.md) gives inputs, CPU time, every comparison, and the scripts to
+[BENCHMARKS.md](https://github.com/DylanCosto/lrpipe/blob/main/BENCHMARKS.md) gives inputs, CPU time, every comparison, and the scripts to
 reproduce them.
 
 **Whole pipeline (`lrpipe run`, all analyses).** These were measured with 0.1.x and have not been
@@ -74,7 +80,7 @@ rerun since the 0.2 changes to BGZF compression and the SV and tandem repeat def
 | HG002 ONT R10.4.1 sup | 99 GB CRAM | 24 min 19 s | 14 min 53 s ¹ | 14 GB |
 
 ¹ Measured with 0.1.5, before haplotagging was added to the pipeline. Haplotagging adds 3–5
-minutes ([BENCHMARKS.md](BENCHMARKS.md#haplotagging)).
+minutes ([BENCHMARKS.md](https://github.com/DylanCosto/lrpipe/blob/main/BENCHMARKS.md#haplotagging)).
 
 **Components against the tools they replace**, on the same inputs and threads:
 
@@ -94,16 +100,17 @@ minutes ([BENCHMARKS.md](BENCHMARKS.md#haplotagging)).
 On CRAM input, `lrpipe depth` is slower than mosdepth, because CRAM decoding dominates (HG003 ONT
 chr20: 8.8 s against 3.3 s).
 
-The total at the top sums the original tools' HG002 HiFi rows: Clair3 on the GPU (2,025 s),
-pb-CpG-tools (1,932 s, on PacBio's own alignment of the same reads), WhatsHap (1,326 s), TRGT
-(645 s), Spectre (148 s), Sniffles2 (73 s) and mosdepth (63 s): 6,212 s. Against it,
-`lrpipe run` took 602 s on the whole genome with every analysis (measured with 0.1.x).
+For context, the individual HG002 HiFi timings sum to 6,212 s for Clair3 on the GPU
+(2,025 s), pb-CpG-tools (1,932 s), WhatsHap (1,326 s), TRGT (645 s), Spectre (148 s),
+Sniffles2 (73 s) and mosdepth (63 s). The 602 s lrpipe benchmark used an alignment
+without base-modification tags. The pb-CpG-tools timing used PacBio's own alignment
+of the same reads, which included those tags. The two totals therefore cover different work.
 
 **Apple silicon.** On an M4 Pro Mac mini (12 cores, 24 GB, CPU only), the full HG002 ONT
 pipeline took 32 min 35 s. Its outputs matched the original tools run on Linux aarch64, and its
 GIAB scores were SNP F1 0.9984 and indel F1 0.9142. On the Apple GPU (`--device metal`),
 `lrpipe snv` ran 16.7x (HiFi) and 23.9x (ONT) faster than Clair3 over a 2 Mb interval
-([details](BENCHMARKS.md#lrpipe-snv-on-an-apple-gpu-metal)).
+([details](https://github.com/DylanCosto/lrpipe/blob/main/BENCHMARKS.md#lrpipe-snv-on-an-apple-gpu-metal)).
 
 ## Accuracy
 
@@ -126,17 +133,17 @@ On the GPU, lrpipe uses the CPU path's network inputs. Clair3's GPU mode stores 
 which overflow at high depth: on *E. coli* K-12 HiFi at 295x, reproducing that mode gave SNP F1
 0.43 against 0.96 on the CPU. As a result, lrpipe's GPU calls agree with its own CPU calls
 (99.58% on HG002 HiFi) more than with Clair3's GPU run (99.34%), at the same F1
-([details](BENCHMARKS.md#gpu-calling-in-022)).
+([details](https://github.com/DylanCosto/lrpipe/blob/main/BENCHMARKS.md#gpu-calling-in-022)).
 
 **Other variant types:**
 
 | Analysis | Truth set | Result |
 |---|---|---|
 | Phasing | GIAB HG002 Q100 v5.0q | switch error 0.31% (HiFi), 0.40% (ONT) |
-| SVs (accuracy mode) | GIAB HG002 v5.0q | about 1,600 more true SVs found than Sniffles2 ([BENCHMARKS.md](BENCHMARKS.md#structural-variants-giab-hg002-v50q)) |
+| SVs (accuracy mode) | GIAB HG002 v5.0q | about 1,600 more true SVs found than Sniffles2 ([BENCHMARKS.md](https://github.com/DylanCosto/lrpipe/blob/main/BENCHMARKS.md#structural-variants-giab-hg002-v50q)) |
 | Tandem repeats | GIAB HG002 TR v1.0.1, Tier 1 | both allele lengths exact at 90.6% of called regions (TRGT 5.1.0: 87.6%); measured with 0.1.x |
 | Repeat expansions | 33 Coriell cell lines (PacBio PureTarget) | repeat counts matched Coriell in 24 of 38 samples (TRGT: 22) |
-| Mendelian consistency | HG002/HG003/HG004 trio, ONT | [BENCHMARKS.md](BENCHMARKS.md#mendelian-consistency-the-hg002-hg003-hg004-trio-ont) |
+| Mendelian consistency | HG002/HG003/HG004 trio, ONT | [BENCHMARKS.md](https://github.com/DylanCosto/lrpipe/blob/main/BENCHMARKS.md#mendelian-consistency-the-hg002-hg003-hg004-trio-ont) |
 
 ## Install
 
@@ -152,7 +159,7 @@ Nanopore data only.**
 
 `lrpipe setup` writes a site configuration for GRCh38, CHM13 or GRCh37. With `--offline`, it
 prints the downloads for a machine without internet access instead
-([`lrpipe/`](crates/lrpipe#setting-up)).
+([`lrpipe/`](https://github.com/DylanCosto/lrpipe/tree/main/crates/lrpipe#setting-up)).
 
 To build from source, you need Rust 1.91 or later and a C compiler:
 
