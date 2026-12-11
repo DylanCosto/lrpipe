@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+- Release the output lock on refused runs and dry runs even if a child process
+  inherited the file descriptor. An active run still excludes other writers.
+- Skip optional model tests when the local default is absent. An explicit bad
+  path still fails and release checks still require all prerequisites.
+- Repair links in the downloadable README and clarify the historical timings.
+
 ## 0.3.0
 
 The first public release.

@@ -1218,7 +1218,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lrpipe"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1250,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "lrpipe-cnv"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "lrpipe-reads",
@@ -1264,7 +1264,7 @@ dependencies = [
 
 [[package]]
 name = "lrpipe-cnv-bench"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1273,7 +1273,7 @@ dependencies = [
 
 [[package]]
 name = "lrpipe-cnv-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1283,7 +1283,7 @@ dependencies = [
 
 [[package]]
 name = "lrpipe-depth"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1295,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "lrpipe-methyl"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1306,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "lrpipe-phase"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bzip2",
@@ -1327,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "lrpipe-reads"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "pasta",
@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "lrpipe-snv"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1363,7 +1363,7 @@ dependencies = [
 
 [[package]]
 name = "lrpipe-sv"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "lrpipe-tr"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "lrpipe-tr-bench"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1919,7 +1919,7 @@ dependencies = [
 
 [[package]]
 name = "pynum"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "md-5",
@@ -2342,7 +2342,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "snv-call"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "lrpipe-reads",
  "lz4_flex",
@@ -2352,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "snv-fullalign"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "ndarray",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "snv-hts"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "pasta",
  "thiserror 2.0.21",
@@ -2372,7 +2372,7 @@ dependencies = [
 
 [[package]]
 name = "snv-infer"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cudarc",
  "gemm",
@@ -2388,7 +2388,7 @@ dependencies = [
 
 [[package]]
 name = "snv-merge"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "log",
@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "snv-mpileup"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "snv-hts",
@@ -2412,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "snv-phase"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "lrpipe-phase",
  "snv-hts",
@@ -2421,7 +2421,7 @@ dependencies = [
 
 [[package]]
 name = "snv-pileup"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "pasta",
@@ -2431,7 +2431,7 @@ dependencies = [
 
 [[package]]
 name = "snv-realign"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rayon",
  "snv-mpileup",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "snv-select"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "thiserror 2.0.21",
