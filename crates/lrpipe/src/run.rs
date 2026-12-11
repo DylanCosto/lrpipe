@@ -201,10 +201,17 @@ pub fn lock(layout: &Layout) -> Result<OutputLock, RunError> {
     fs::create_dir_all(&dir).map_err(io_error(format!("creating {}", dir.display())))?;
     let lock_path = dir.join("lock");
     let lock = File::create(&lock_path).map_err(io_error(format!("creating {}", lock_path.display())))?;
+    lock_and_claim(layout, &lock_path, lock)
+}
+
+fn lock_and_claim(layout: &Layout, lock_path: &Path, lock: File) -> Result<OutputLock, RunError> {
     lock.try_lock().map_err(|e| match e {
         fs::TryLockError::WouldBlock => RunError::Busy(layout.root().to_path_buf()),
         fs::TryLockError::Error(source) => RunError::Io { context: format!("locking {}", lock_path.display()), source },
     })?;
+    // Install the guard before any fallible checks. Even a refused run must unlock
+    // explicitly if a concurrent fork still has a copy of the descriptor.
+    let lock = OutputLock(lock);
     // Asked before `claim` records this run's sample, so a run turned away below leaves nothing
     // that would make the next one take the directory for lrpipe's.
     let earlier_run = earlier_run(layout);
@@ -213,7 +220,7 @@ pub fn lock(layout: &Layout) -> Result<OutputLock, RunError> {
     }
     claim(layout)?;
     tidy(layout, earlier_run)?;
-    Ok(OutputLock(lock))
+    Ok(lock)
 }
 
 /// What [`lock`] would refuse the output directory for, checked without writing anything, as a
@@ -227,11 +234,11 @@ pub fn lock(layout: &Layout) -> Result<OutputLock, RunError> {
 pub fn check(layout: &Layout) -> Result<(), RunError> {
     let lock_path = layout.root().join(".lrpipe").join("lock");
     match File::open(&lock_path) {
-        // Shared, and released when the file is dropped, at once: a run's exclusive lock refuses
+        // Shared and released at once with the same guard: a run's exclusive lock refuses
         // it, and it refuses no run or other check (an exclusive lock on a file open read-only
         // also fails on NFS, where flock is fcntl's).
         Ok(file) => match file.try_lock_shared() {
-            Ok(()) => {}
+            Ok(()) => drop(OutputLock(file)),
             Err(fs::TryLockError::WouldBlock) => return Err(RunError::Busy(layout.root().to_path_buf())),
             Err(fs::TryLockError::Error(source)) => {
                 return Err(RunError::Io { context: format!("locking {}", lock_path.display()), source });
@@ -1030,6 +1037,26 @@ fn stamped(stage: &Stage, layout: &Layout, fingerprint: &Fingerprint) -> Option<
 mod tests {
     use super::*;
     use crate::plan::Priority;
+
+    #[test]
+    fn a_refused_run_unlocks_even_with_a_duplicate_descriptor() {
+        let root = std::env::temp_dir().join(format!("lrpipe-refused-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".lrpipe")).expect("scratch directory");
+        let layout = Layout::new(&root, "S");
+        fs::write(layout.manifest(), "{}").expect("foreign manifest");
+        let path = root.join(".lrpipe/lock");
+        let file = File::create(&path).expect("lock file");
+        // Keep the same open file description alive, as a concurrent fork can until exec.
+        let duplicate = file.try_clone().expect("duplicate descriptor");
+        assert!(matches!(lock_and_claim(&layout, &path, file), Err(RunError::Foreign(_))));
+        fs::remove_file(layout.manifest()).expect("remove foreign manifest");
+        let running = lock(&layout).expect("the refused run released its lock");
+        assert!(matches!(lock(&layout), Err(RunError::Busy(_))));
+        drop(running);
+        drop(duplicate);
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn a_dry_runs_check_takes_the_lock_shared() {
