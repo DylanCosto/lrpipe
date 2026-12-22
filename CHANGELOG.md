@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- lrpipe-sv `--read-support-genotypes` (and so `--accuracy` and `lrpipe run`) no longer writes
+  insertions of 2.5 kb or more that pass the filters as `0/0`. They pass on their scaled support,
+  so where their reads alone favour the reference they are now `0/1` with a GQ of 0. Their `VAF`
+  is now that of the `DR` and `DV` beside it; it was that of the scaled support. The same calls
+  pass, and output without the option is unchanged.
+
 ## 0.3.1
 
 - Release the output lock on refused runs and dry runs even if a child process

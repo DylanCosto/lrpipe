@@ -88,6 +88,9 @@ pub struct SvCall {
     pub svlen: i64,
     pub svlens: Option<Vec<i64>>,
     pub genotype: Option<Genotype>,
+    /// The share of the reads that support the call as the filters count it: `VAF`, but of the
+    /// scaled support of a long insertion with `--read-support-genotypes` too.
+    pub filter_vaf: f64,
     pub precise: bool,
     pub support: usize,
     pub rnames: Vec<Arc<[u8]>>,
@@ -302,6 +305,7 @@ pub fn call_from(mut cluster: Cluster, tab: &Leadtab, cfg: &Config) -> Option<Sv
         svlen,
         svlens: cfg.args.dev_emit_sv_lengths.then(|| svlens.clone()),
         genotype: None,
+        filter_vaf: 0.0,
         precise,
         support,
         rnames,
@@ -597,7 +601,7 @@ fn qc_sv_post_annotate(c: &mut SvCall, tab: &Leadtab, cfg: &Config, coverage_tot
         }};
     }
     let args = &cfg.args;
-    let af = c.info_num("VAF").unwrap_or(0.0);
+    let af = c.filter_vaf;
     let is_mosaic = af <= args.mosaic_af_max;
     let gt_low = c.genotype.as_ref().is_none_or(|g| g.a + g.b < 2);
     if c.cov_center < args.qc_coverage && gt_low && c.svtype != SvType::Del && c.svlen.abs() > args.long_del_length {
@@ -823,12 +827,15 @@ fn genotype_sv(c: &mut SvCall, cfg: &Config, phase: Phase, ins_tab: &Leadtab) {
     let coverage = read_coverage.max(support);
     let af = support as f64 / coverage as f64;
     let (gt1, gq, z) = genotype_likelihoods(support, coverage, args);
-    // --read-support-genotypes: only GT, GQ, DR and DV come from the reads; VAF and every filter
-    // keep the scaled support.
+    // --read-support-genotypes: GT, GQ, DR, DV and VAF come from the reads; every filter keeps
+    // the scaled support.
     let (gt1, gq, support, coverage) = if args.read_support_genotypes && c.svtype == SvType::Ins {
         let reads = c.support as i64;
         let reads_coverage = read_coverage.max(reads);
         let (gt, gq, _) = genotype_likelihoods(reads, reads_coverage, args);
+        // A call made on the scaled support has the insertion, though its reads alone favour
+        // the reference: heterozygous, of no quality.
+        let (gt, gq) = if gt == (0, 0) && gt1 != (0, 0) { ((0, 1), 0) } else { (gt, gq) };
         (gt, gq, reads, reads_coverage)
     } else {
         (gt1, gq, support, coverage)
@@ -847,7 +854,8 @@ fn genotype_sv(c: &mut SvCall, cfg: &Config, phase: Phase, ins_tab: &Leadtab) {
         (ga, gb) = (0, 1);
     }
     c.genotype = Some(Genotype { a: ga, b: gb, gq, dr: coverage - support, dv: support, phase });
-    c.info.insert("VAF", Info::Float(af));
+    c.filter_vaf = af;
+    c.info.insert("VAF", Info::Float(support as f64 / coverage as f64));
 }
 
 /// The likeliest genotype of `support` variant reads out of `coverage`, its GQ, and the Z score
@@ -1003,5 +1011,72 @@ mod tests {
         assert_eq!(scaled, 36);
         assert_eq!(genotype_likelihoods(scaled, scaled.max(33), &args).0, (1, 1));
         assert_eq!(genotype_likelihoods(reads, 33, &args).0, (0, 1));
+    }
+
+    /// A call of `support` reads at depth `depth` throughout, ready for genotyping.
+    fn call(svtype: SvType, svlen: i64, support: usize, depth: i64) -> SvCall {
+        SvCall {
+            svtype,
+            pos: 10_000,
+            end: 10_000 + if svtype == SvType::Ins { 0 } else { svlen.abs() },
+            id: "T.0S0".into(),
+            alt: Alt::Symbolic,
+            qual: 60,
+            filter: "PASS",
+            info: BTreeMap::new(),
+            svlen,
+            svlens: None,
+            genotype: None,
+            filter_vaf: 0.0,
+            precise: true,
+            support,
+            rnames: Vec::new(),
+            qc: true,
+            rescuable: false,
+            nm: 0.0,
+            fwd: support,
+            rev: 0,
+            cov_up: depth,
+            cov_start: depth,
+            cov_center: depth,
+            cov_end: depth,
+            cov_down: depth,
+            bnd: None,
+            cluster: Cluster::for_test(svtype, Vec::new()),
+        }
+    }
+
+    fn config(options: &[&str]) -> Config {
+        let args = Args::parse_from(["lrpipe-sv", "-i", "x.bam"].iter().chain(options));
+        Config::from_args(args, String::new()).expect("valid options")
+    }
+
+    /// (GT, GQ, DR, DV, VAF, passes) of an insertion of `svlen` bases.
+    fn genotyped(options: &[&str], svlen: i64, support: usize, depth: i64) -> ((i64, i64), i64, i64, i64, f64, bool) {
+        let cfg = config(options);
+        let mut c = call(SvType::Ins, svlen, support, depth);
+        genotype_sv(&mut c, &cfg, Phase::default(), &Leadtab::default());
+        let passes = c.filter == "PASS" && qc_sv_post_annotate(&mut c, &Leadtab::default(), &cfg, 60.0, 0.0);
+        let vaf = c.info_num("VAF").expect("VAF");
+        let g = c.genotype.expect("a genotype");
+        ((g.a, g.b), g.gq, g.dr, g.dv, vaf, passes)
+    }
+
+    #[test]
+    fn a_passing_long_insertion_is_not_homozygous_reference() {
+        // An 8,215-base insertion with 11 reads of 64, scaled to 30: heterozygous to Sniffles2.
+        let (gt, _, dr, dv, vaf, passes) = genotyped(&[], 8215, 11, 64);
+        assert_eq!((gt, dr, dv, vaf, passes), ((0, 1), 34, 30, 30.0 / 64.0, true));
+        // From its reads it still passes on the scaled support, so its genotype has the
+        // insertion, with no quality as the reads alone favour the reference.
+        let from_reads = genotyped(&["--read-support-genotypes"], 8215, 11, 64);
+        assert_eq!(from_reads, ((0, 1), 0, 53, 11, 11.0 / 64.0, true));
+        // Where the reads do support it, their genotype and its quality stand.
+        let (gt, gq, dr, dv, vaf, passes) = genotyped(&["--read-support-genotypes"], 2748, 18, 33);
+        assert_eq!((gt, dr, dv, vaf, passes), ((0, 1), 15, 18, 18.0 / 33.0, true));
+        assert!(gq > 0, "GQ {gq}");
+        // One that not even the scaled support favours is homozygous reference, and filtered.
+        let (gt, .., passes) = genotyped(&["--read-support-genotypes"], 2748, 2, 60);
+        assert_eq!((gt, passes), ((0, 0), false));
     }
 }

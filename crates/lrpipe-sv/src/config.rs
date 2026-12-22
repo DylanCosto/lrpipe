@@ -278,8 +278,9 @@ pub struct Args {
     /// lrpipe-sv improvement (changes output): genotype insertions of --long-ins-length or more
     /// from the reads that support them. Sniffles2 scales their support up with their length,
     /// for the reads clipped inside them, but already counts those reads (SUPPORT_LONG), so its
-    /// heterozygous long insertions come out 1/1. Only GT, GQ, DR and DV change: VAF and every
-    /// filter keep the scaled count, so the same calls pass
+    /// heterozygous long insertions come out 1/1. Only GT, GQ, DR, DV and VAF change: every
+    /// filter keeps the scaled count, so the same calls pass. One whose reads alone favour the
+    /// reference is 0/1 with GQ 0
     #[arg(long, help_heading = "lrpipe-sv improvements")]
     pub read_support_genotypes: bool,
     /// lrpipe-sv improvement (changes output): report two alleles at a locus when the

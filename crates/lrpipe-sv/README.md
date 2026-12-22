@@ -261,10 +261,11 @@ insertion GIAB has as 0/1 has 18 supporting reads of 33, scaled to 36: `DV=36`, 
 In the HG002, HG003, HG004 trio this was the largest source of Mendelian errors among long
 insertions: a heterozygous insertion called 1/1 in a parent or in the son.
 
-`--read-support-genotypes` computes GT, GQ, DR and DV of these insertions from the reads that
-support them. `VAF` and every filter keep the scaled support, so the same calls pass with the
-same positions, lengths and filters; only the genotype and the `PHASE` field's homozygous flag
-change. Whole genome, Truvari against GIAB v5.0q through `lrpipe run`'s phasing:
+`--read-support-genotypes` computes GT, GQ, DR, DV and `VAF` of these insertions from the reads
+that support them. Every filter keeps the scaled support, so the same calls pass with the same
+positions, lengths and filters; only the genotype, `VAF` and the `PHASE` field's homozygous flag
+change. An insertion that passes on its scaled support while its reads alone favour the reference
+(11 of 64, say) is written `0/1` with a GQ of 0, not `0/0`: filter on GQ to leave these out. Whole genome, Truvari against GIAB v5.0q through `lrpipe run`'s phasing:
 
 | data | `--accuracy` before | with `--read-support-genotypes` |
 |---|---:|---:|
