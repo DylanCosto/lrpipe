@@ -306,6 +306,11 @@ pub struct Args {
     /// have the filter in the header
     #[arg(long, conflicts_with_all = ["mosaic", "regions", "region", "genotype_vcf"], help_heading = "lrpipe-sv improvements")]
     pub check_large_depth: bool,
+    /// lrpipe-sv improvement (changes output): leave out breakends (BND) whose mate is not on a
+    /// human chromosome (1 to 22, X, Y, M or MT, with or without chr), but on an unplaced,
+    /// unlocalized, alternate or decoy contig
+    #[arg(long, help_heading = "lrpipe-sv improvements")]
+    pub bnd_chromosomes_only: bool,
     /// What every record's ID starts with, as in Sniffles2.INS.1AS0; may be empty
     #[arg(long, value_name = "PREFIX", default_value = DEFAULT_ID_PREFIX, value_parser = id_prefix, help_heading = "lrpipe-sv improvements")]
     pub id_prefix: String,

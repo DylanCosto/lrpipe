@@ -479,6 +479,19 @@ pub fn check_large_depth(calls: &mut [SvCall], cv: &Coverage<'_>, cfg: &Config) 
     }
 }
 
+/// `--bnd-chromosomes-only`: whether a call's mate, if it has one, is on a human chromosome.
+pub fn mate_on_chromosome(c: &SvCall) -> bool {
+    c.bnd.as_ref().is_none_or(|b| is_chromosome(&b.mate_contig))
+}
+
+/// Whether a contig is one of the human chromosomes 1 to 22, X, Y and M (or MT), with or without
+/// `chr`, and not an unplaced, unlocalized, alternate or decoy sequence.
+fn is_chromosome(contig: &str) -> bool {
+    let name = contig.strip_prefix("chr").unwrap_or(contig);
+    matches!(name, "X" | "Y" | "M" | "MT")
+        || (!name.starts_with(['0', '+']) && name.parse::<u8>().is_ok_and(|n| (1..=22).contains(&n)))
+}
+
 /// The median of some values.
 fn median(mut values: Vec<i64>) -> f64 {
     values.sort_unstable();
@@ -1197,5 +1210,22 @@ mod tests {
         // All of it N: nothing to judge.
         let mask = NRuns::of(vec![(1_000_000, 1_500_000)]);
         assert_eq!(depth_filter(SvType::Dup, 40, Some(&mask), &[]).0, "PASS");
+    }
+
+    #[test]
+    fn breakends_to_other_contigs_are_told_apart() {
+        for name in ["chr1", "1", "chr22", "chrX", "Y", "chrM", "MT"] {
+            assert!(is_chromosome(name), "{name}");
+        }
+        let others = ["chrUn_KI270742v1", "chr1_KI270706v1_random", "chr6_GL000256v2_alt", "chrEBV", "GL000220.1"];
+        for name in others.into_iter().chain(["hs37d5", "chr0", "chr23", "chr01", "chr+1", "chr", ""]) {
+            assert!(!is_chromosome(name), "{name}");
+        }
+        let mut c = call(SvType::Bnd, 0, 10, 30);
+        assert!(mate_on_chromosome(&c), "a call without a mate stays");
+        for (mate, kept) in [("chr7", true), ("chrUn_KI270742v1", false)] {
+            c.bnd = Some(BndInfo { mate_contig: mate.into(), mate_ref_start: 5, is_first: true, is_reverse: false });
+            assert_eq!(mate_on_chromosome(&c), kept, "{mate}");
+        }
     }
 }

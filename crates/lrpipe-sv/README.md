@@ -289,6 +289,13 @@ unknown bases (`N`) are left out if `--reference` is given; calls with fewer tha
 left as they are. It is not part of `--accuracy`, and not for `--mosaic`, `--regions` or
 `--genotype-vcf`.
 
+### `--bnd-chromosomes-only`
+
+Leaves out breakends whose mate is on an unplaced, unlocalized, alternate or decoy contig, from the
+VCF and the SNF. Chromosomes are known by their human names: 1 to 22, X, Y, M and MT, with or
+without `chr`. Breakends *on* such contigs with their mate on a chromosome stay; `--contig` or a
+filter on `CHROM` leaves those out.
+
 ### `--id-prefix`
 
 Record IDs are Sniffles2's by default, name included (`Sniffles2.INS.1AS0`).
