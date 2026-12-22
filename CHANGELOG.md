@@ -10,6 +10,7 @@
 - lrpipe-sv `--check-large-depth` gives DEL and DUP calls above 200 kb, which Sniffles2's coverage
   check does not cover, the filter `DEPTH_UNCHANGED` when the depth inside them is that of the rest
   of the contig. Off by default, and not part of `--accuracy`.
+- lrpipe-sv `--id-prefix` sets what record IDs start with, still `Sniffles2.` by default.
 
 ## 0.3.1
 

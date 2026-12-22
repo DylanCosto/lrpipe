@@ -289,6 +289,12 @@ unknown bases (`N`) are left out if `--reference` is given; calls with fewer tha
 left as they are. It is not part of `--accuracy`, and not for `--mosaic`, `--regions` or
 `--genotype-vcf`.
 
+### `--id-prefix`
+
+Record IDs are Sniffles2's by default, name included (`Sniffles2.INS.1AS0`).
+`--id-prefix lrpipe-sv.` writes `lrpipe-sv.INS.1AS0`, in the ID column and, for several samples,
+in the `ID` sample field. `lrpipe-sv phase` takes the prefix from the phasing evidence.
+
 ### Per-technology tuning (not adopted)
 
 `--accuracy` is one preset for both HiFi and ONT. To check whether separate presets would pay

@@ -306,6 +306,9 @@ pub struct Args {
     /// have the filter in the header
     #[arg(long, conflicts_with_all = ["mosaic", "regions", "region", "genotype_vcf"], help_heading = "lrpipe-sv improvements")]
     pub check_large_depth: bool,
+    /// What every record's ID starts with, as in Sniffles2.INS.1AS0; may be empty
+    #[arg(long, value_name = "PREFIX", default_value = DEFAULT_ID_PREFIX, value_parser = id_prefix, help_heading = "lrpipe-sv improvements")]
+    pub id_prefix: String,
 
     /// Also write read depth, counted in the same pass over the reads, with output identical to
     /// `mosdepth -n` (and lrpipe-depth): PREFIX.mosdepth.summary.txt and .global.dist.txt, and with
@@ -690,6 +693,17 @@ pub fn is_bgzip_name(path: &str) -> bool {
     path.ends_with(".gz") || path.ends_with(".bgz")
 }
 
+/// `--id-prefix`'s default, Sniffles2's own.
+pub const DEFAULT_ID_PREFIX: &str = "Sniffles2.";
+
+/// Parses `--id-prefix`: characters that a VCF's ID column and its ID sample field can hold.
+fn id_prefix(text: &str) -> Result<String, String> {
+    match text.chars().find(|&c| !c.is_ascii_graphic() || matches!(c, ';' | ',' | ':')) {
+        Some(c) => Err(format!("{c:?} cannot be in a VCF record's ID")),
+        None => Ok(text.to_owned()),
+    }
+}
+
 /// How `--minsupport` is applied.
 #[derive(Debug, Clone, Copy)]
 pub enum MinSupport {
@@ -898,6 +912,19 @@ mod tests {
         let cnv = c.cnv.expect("--cnv");
         assert_eq!(cnv.only_chr, Some(vec!["c1".to_owned(), "c2".to_owned()]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn id_prefixes_that_break_a_vcf_are_refused() {
+        let prefix =
+            |p: &str| Args::try_parse_from(["lrpipe-sv", "-i", "x.bam", "--id-prefix", p]).map(|a| a.id_prefix);
+        assert_eq!(cfg(&[]).args.id_prefix, "Sniffles2.");
+        for good in ["", "lrpipe-sv.", "S1_"] {
+            assert_eq!(prefix(good).expect(good), good);
+        }
+        for bad in ["a b", "a\t", "a;b", "a,b", "a:b"] {
+            assert!(prefix(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -305,8 +305,9 @@ pub fn write_record(
     let qual = rec.qual.map_or_else(|| ".".to_string(), |q| q.clamp(0, MAX_QUAL).to_string());
     let _ = write!(
         out,
-        "{}\t{pos}\tSniffles2.{}\t{}\t{}\t{qual}\t{}\t{info}\t{format}\t",
+        "{}\t{pos}\t{}{}\t{}\t{}\t{qual}\t{}\t{info}\t{format}\t",
         rec.contig,
+        cfg.args.id_prefix,
         rec.id,
         String::from_utf8_lossy(&ref_seq),
         String::from_utf8_lossy(&alt),
@@ -498,5 +499,38 @@ mod tests {
     fn the_large_depth_filter_is_in_the_header_when_used() {
         let filters = |options: &[&str]| header(&config(options), &[], &[], "").matches(LARGE_DEPTH_FILTER).count();
         assert_eq!((filters(&[]), filters(&["--accuracy"]), filters(&["--check-large-depth"])), (0, 0, 1));
+    }
+
+    #[test]
+    fn ids_start_with_the_prefix() {
+        let id = |options: &[&str]| {
+            let mut line = String::new();
+            let record = Record {
+                contig: "chr1",
+                svtype: SvType::Del,
+                pos: 99,
+                end: 199,
+                svlen: -100,
+                id: "DEL.1AS0",
+                alt: &Alt::Symbolic,
+                qual: Some(60),
+                filter: "PASS",
+                precise: true,
+                support: 9,
+                rnames: Vec::new(),
+                coverage: [Some(20); 5],
+                fwd: 5,
+                rev: 4,
+                nm: Info::Int(-1),
+                svlens: None,
+                info: Vec::new(),
+            };
+            assert!(write_record(&mut line, record, "GT", &config(options), Reference::Absent).expect("no reference"));
+            line.split('\t').nth(2).expect("an ID").to_owned()
+        };
+        assert_eq!(id(&[]), "Sniffles2.DEL.1AS0");
+        assert_eq!(id(&["--accuracy"]), "Sniffles2.DEL.1AS0");
+        assert_eq!(id(&["--id-prefix", "lrpipe-sv."]), "lrpipe-sv.DEL.1AS0");
+        assert_eq!(id(&["--id-prefix", ""]), "DEL.1AS0");
     }
 }
