@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use crate::call::{Alt, Genotype, Info, Phase, SvCall};
+use crate::call::{Alt, Genotype, Info, LARGE_DEPTH_FILTER, Phase, SvCall};
 use crate::config::Config;
 use crate::fasta::Contig;
 use crate::pymath;
@@ -93,6 +93,12 @@ pub fn header(cfg: &Config, contigs: &[(String, i64)], samples: &[String], date:
         let _ = writeln!(h, "##contig=<ID={name},length={len}>");
     }
     h.push_str(HEADER_BODY);
+    if cfg.args.check_large_depth {
+        let _ = writeln!(
+            h,
+            "##FILTER=<ID={LARGE_DEPTH_FILTER},Description=\"Large DEL or DUP without the change in depth it implies\">"
+        );
+    }
     if cfg.args.dev_emit_sv_lengths {
         h.push_str(
             "##INFO=<ID=SVLENGTHS,Number=.,Type=Integer,Description=\"Lengths of structural variation (all)\">\n",
@@ -428,6 +434,8 @@ fn ref_and_alt(
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
 
     fn gt(a: i64, b: i64, hp: Option<&str>, ps: Option<&str>) -> Genotype {
@@ -479,5 +487,16 @@ mod tests {
             iupac_to_n_in_bases(&mut s);
             assert_eq!(String::from_utf8(s).expect("ascii"), want, "{alt}");
         }
+    }
+
+    fn config(options: &[&str]) -> Config {
+        let args = crate::config::Args::parse_from(["lrpipe-sv", "-i", "x.bam"].iter().chain(options));
+        Config::from_args(args, String::new()).expect("valid options")
+    }
+
+    #[test]
+    fn the_large_depth_filter_is_in_the_header_when_used() {
+        let filters = |options: &[&str]| header(&config(options), &[], &[], "").matches(LARGE_DEPTH_FILTER).count();
+        assert_eq!((filters(&[]), filters(&["--accuracy"]), filters(&["--check-large-depth"])), (0, 0, 1));
     }
 }

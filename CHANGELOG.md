@@ -7,6 +7,9 @@
   so where their reads alone favour the reference they are now `0/1` with a GQ of 0. Their `VAF`
   is now that of the `DR` and `DV` beside it; it was that of the scaled support. The same calls
   pass, and output without the option is unchanged.
+- lrpipe-sv `--check-large-depth` gives DEL and DUP calls above 200 kb, which Sniffles2's coverage
+  check does not cover, the filter `DEPTH_UNCHANGED` when the depth inside them is that of the rest
+  of the contig. Off by default, and not part of `--accuracy`.
 
 ## 0.3.1
 

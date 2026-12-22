@@ -58,6 +58,18 @@ pub struct Phase {
     pub ps: Option<String>,
 }
 
+/// The filter of `--check-large-depth`.
+pub const LARGE_DEPTH_FILTER: &str = "DEPTH_UNCHANGED";
+/// `--check-large-depth`: the width of the windows whose depths it compares.
+const DEPTH_WINDOW: i64 = 1000;
+/// `--check-large-depth`: the fewest windows whose median it trusts.
+const DEPTH_MIN_WINDOWS: usize = 20;
+/// The largest depth of a deletion relative to the rest of its contig: halfway between no change
+/// (1) and the loss of one copy of two (0.5).
+const DEL_MAX_DEPTH_RATIO: f64 = 0.75;
+/// The smallest depth of a duplication: halfway between no change (1) and one more copy (1.5).
+const DUP_MIN_DEPTH_RATIO: f64 = 1.25;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Genotype {
     pub a: i64,
@@ -422,6 +434,56 @@ pub fn annotate_coverage(calls: &mut [SvCall], cv: &Coverage<'_>, cfg: &Config) 
             c.cov_down = v;
         }
     }
+}
+
+/// `--check-large-depth`: gives the passing DEL and DUP calls longer than Sniffles2's own coverage
+/// check covers (`--dev-longer-del`, `--dev-longer-dup`) the filter [`LARGE_DEPTH_FILTER`] when
+/// the depth inside them has not changed by at least half of one copy of two.
+///
+/// Compares the median depth of the [`DEPTH_WINDOW`] windows inside the call with that of the
+/// contig's other covered windows. Windows with `N` bases are left out. Calls with fewer than
+/// [`DEPTH_MIN_WINDOWS`] windows inside or outside are left as they are.
+pub fn check_large_depth(calls: &mut [SvCall], cv: &Coverage<'_>, cfg: &Config) {
+    let checked = |c: &SvCall| {
+        c.filter == "PASS"
+            && match c.svtype {
+                SvType::Del => c.svlen.abs() > cfg.dev_longer_del,
+                SvType::Dup => c.svlen.abs() > cfg.dev_longer_dup,
+                _ => false,
+            }
+    };
+    if !calls.iter().any(checked) {
+        return;
+    }
+    let sums = cv.window_sums(DEPTH_WINDOW);
+    // Whole windows without N bases, by position.
+    let windows: Vec<(i64, i64)> = (0..cv.len / DEPTH_WINDOW)
+        .map(|w| (w * DEPTH_WINDOW, sums[w as usize]))
+        .filter(|&(start, _)| cv.n_mask.is_none_or(|m| m.long_overlap(start, start + DEPTH_WINDOW, 1) == 0))
+        .collect();
+    for c in calls.iter_mut().filter(|c| checked(c)) {
+        let (start, end) = (c.pos, c.pos + c.svlen.abs());
+        let within = |s: i64| s >= start && s + DEPTH_WINDOW <= end;
+        let apart = |s: i64| s + DEPTH_WINDOW <= start || s >= end;
+        let inside: Vec<i64> = windows.iter().filter(|w| within(w.0)).map(|w| w.1).collect();
+        let outside: Vec<i64> = windows.iter().filter(|w| apart(w.0) && w.1 > 0).map(|w| w.1).collect();
+        if inside.len().min(outside.len()) < DEPTH_MIN_WINDOWS {
+            continue;
+        }
+        let ratio = median(inside) / median(outside);
+        let changed = if c.svtype == SvType::Del { ratio <= DEL_MAX_DEPTH_RATIO } else { ratio >= DUP_MIN_DEPTH_RATIO };
+        if !changed {
+            c.filter = LARGE_DEPTH_FILTER;
+            c.qc = c.qc && !cfg.args.pass_only;
+        }
+    }
+}
+
+/// The median of some values.
+fn median(mut values: Vec<i64>) -> f64 {
+    values.sort_unstable();
+    let n = values.len();
+    (values[(n - 1) / 2] + values[n / 2]) as f64 / 2.0
 }
 
 fn rescale_support(c: &SvCall, cfg: &Config) -> i64 {
@@ -1078,5 +1140,62 @@ mod tests {
         // One that not even the scaled support favours is homozygous reference, and filtered.
         let (gt, .., passes) = genotyped(&["--read-support-genotypes"], 2748, 2, 60);
         assert_eq!((gt, passes), ((0, 0), false));
+    }
+
+    /// Reads of 10 kb over a 3 Mb contig, `depth` deep, and `inside` deep from 1 Mb to 1.5 Mb.
+    fn spans(depth: i64, inside: i64) -> Vec<(i64, i64)> {
+        let tile = |start: i64, end: i64, depth: i64| {
+            (start / 10_000..end / 10_000).flat_map(move |k| (0..depth).map(move |_| (k * 10_000, (k + 1) * 10_000)))
+        };
+        tile(0, 1_000_000, depth)
+            .chain(tile(1_000_000, 1_500_000, inside))
+            .chain(tile(1_500_000, 3_000_000, depth))
+            .collect()
+    }
+
+    /// The filter `--check-large-depth` leaves on a call from 1 Mb to 1.5 Mb.
+    fn depth_filter(svtype: SvType, inside: i64, mask: Option<&NRuns>, options: &[&str]) -> (&'static str, bool) {
+        let len = if svtype == SvType::Del { -500_000 } else { 500_000 };
+        let mut c = [call(svtype, len, 20, 40)];
+        c[0].pos = 1_000_000;
+        check_large_depth(&mut c, &Coverage::new(&spans(40, inside), 3_000_000, mask), &config(options));
+        (c[0].filter, c[0].qc)
+    }
+
+    #[test]
+    fn large_calls_without_a_change_in_depth_are_filtered() {
+        const UNCHANGED: (&str, bool) = (LARGE_DEPTH_FILTER, true);
+        const PASS: (&str, bool) = ("PASS", true);
+        for (svtype, inside, want) in [
+            (SvType::Del, 40, UNCHANGED),
+            (SvType::Del, 60, UNCHANGED),
+            (SvType::Del, 20, PASS),
+            (SvType::Del, 0, PASS),
+            (SvType::Dup, 40, UNCHANGED),
+            (SvType::Dup, 20, UNCHANGED),
+            (SvType::Dup, 60, PASS),
+            (SvType::Dup, 80, PASS),
+            (SvType::Inv, 40, PASS),
+        ] {
+            assert_eq!(depth_filter(svtype, inside, None, &[]), want, "{svtype:?} at depth {inside} of 40");
+        }
+        // --pass-only leaves them out.
+        assert_eq!(depth_filter(SvType::Dup, 40, None, &["--pass-only"]), (LARGE_DEPTH_FILTER, false));
+        // Those Sniffles2's check covers are its own.
+        assert_eq!(
+            depth_filter(SvType::Dup, 40, None, &["--dev-longer-dup", "500000", "--long-dup-length", "200000"]),
+            PASS
+        );
+    }
+
+    #[test]
+    fn large_calls_over_unknown_sequence_are_judged_on_the_known() {
+        // 300 of the 500 kb are N: a duplication by the rest, and no deletion.
+        let mask = NRuns::of(vec![(1_100_000, 1_400_000)]);
+        assert_eq!(depth_filter(SvType::Dup, 60, Some(&mask), &[]).0, "PASS");
+        assert_eq!(depth_filter(SvType::Del, 40, Some(&mask), &[]).0, LARGE_DEPTH_FILTER);
+        // All of it N: nothing to judge.
+        let mask = NRuns::of(vec![(1_000_000, 1_500_000)]);
+        assert_eq!(depth_filter(SvType::Dup, 40, Some(&mask), &[]).0, "PASS");
     }
 }

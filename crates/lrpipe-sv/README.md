@@ -276,6 +276,19 @@ Precision, recall and F1 are unchanged, call for call. On the ONT trio (`lrpipe 
 on each sample), Mendelian errors among PASS insertions of 1 kb or more fall from 15.1% to 6.6%
 (all SVs: 5.29% to 4.78%).
 
+### `--check-large-depth`
+
+Sniffles2 checks the coverage of a DEL or DUP of 50 to 200 kb at five points and does not check
+longer ones, so a pair of breakends that is really an inversion, a translocation or a repeat can
+pass as a DEL or DUP of megabases over sequence of unchanged depth. `--check-large-depth`
+compares, for each passing DEL and DUP above 200 kb, the median depth of the 1 kb windows inside it
+with that of the rest of its contig. A DEL above 0.75 of it, or a DUP below 1.25 (halfway to the
+loss or gain of one copy of two), gets the filter `DEPTH_UNCHANGED`; `--pass-only` leaves it out.
+The breakpoints may still be real, so the call is kept, but it is not a loss or gain. Windows with
+unknown bases (`N`) are left out if `--reference` is given; calls with fewer than 20 windows are
+left as they are. It is not part of `--accuracy`, and not for `--mosaic`, `--regions` or
+`--genotype-vcf`.
+
 ### Per-technology tuning (not adopted)
 
 `--accuracy` is one preset for both HiFi and ONT. To check whether separate presets would pay

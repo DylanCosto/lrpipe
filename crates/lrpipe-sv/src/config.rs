@@ -299,6 +299,13 @@ pub struct Args {
     /// --split-alleles: length noise floor, relative to the longer allele
     #[arg(long, default_value_t = 0.01, help_heading = "lrpipe-sv improvements")]
     pub split_noise: f64,
+    /// lrpipe-sv improvement (changes output): check the depth of the DEL and DUP calls longer
+    /// than Sniffles2's coverage check covers (200 kb). A DEL whose median depth is above 0.75 of
+    /// the rest of its contig's, or a DUP below 1.25, gets the filter DEPTH_UNCHANGED. Use with
+    /// --reference, so that unknown sequence (N) is left out. When combining SNFs, give it to
+    /// have the filter in the header
+    #[arg(long, conflicts_with_all = ["mosaic", "regions", "region", "genotype_vcf"], help_heading = "lrpipe-sv improvements")]
+    pub check_large_depth: bool,
 
     /// Also write read depth, counted in the same pass over the reads, with output identical to
     /// `mosdepth -n` (and lrpipe-depth): PREFIX.mosdepth.summary.txt and .global.dist.txt, and with
