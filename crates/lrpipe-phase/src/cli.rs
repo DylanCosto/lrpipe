@@ -470,8 +470,14 @@ struct PhaseArgs {
     /// Coverage reduction parameter in the internal core phasing algorithm
     #[arg(long = "internal-downsampling", value_name = "COVERAGE", default_value_t = 15)]
     max_coverage: usize,
-    /// Minimum mapping quality
-    #[arg(long = "mapping-quality", visible_alias = "mapq", value_name = "QUAL", default_value_t = 20)]
+    /// Minimum mapping quality (default with --accuracy: 5)
+    #[arg(
+        long = "mapping-quality",
+        visible_alias = "mapq",
+        value_name = "QUAL",
+        default_value_t = 20,
+        default_value_if("accuracy", "true", "5")
+    )]
     mapping_quality: i32,
     /// Phase only SNVs
     #[arg(long)]
@@ -521,7 +527,7 @@ struct PhaseArgs {
     /// Only work on samples mentioned in the provided PED file.
     #[arg(long)]
     use_ped_samples: bool,
-    /// Use also supplementary alignments
+    /// Use also supplementary alignments (always on with --accuracy)
     #[arg(long)]
     use_supplementary: bool,
     /// Skip supplementary alignments further than DIST bp away from the primary alignment
@@ -531,6 +537,10 @@ struct PhaseArgs {
     /// --max-memory (output is identical for any value)
     #[arg(short = 't', long, default_value_t = 1)]
     threads: usize,
+    /// Phase as accurately as possible instead of as WhatsHap does: reads are compared with the haplotypes of
+    /// neighbouring variants together, and multi-ALT sites are phased too
+    #[arg(long)]
+    accuracy: bool,
     /// Memory in MB the phasing algorithm may use to keep backtrace tables instead of recomputing them
     /// (output is identical for any value)
     #[arg(long = "dp-memory", value_name = "MB", default_value_t = 1024)]
@@ -774,6 +784,9 @@ pub fn main(args: Vec<OsString>) -> Result<()> {
             if a.reference.is_some() && a.no_reference {
                 bail!("Options --reference and --no-reference cannot be used together");
             }
+            if a.accuracy && a.reference.is_none() {
+                bail!("Option --accuracy needs a reference (--reference).");
+            }
             if a.phase_input_files.is_empty() && a.ped.is_none() {
                 bail!("Not providing any PHASEINPUT files only allowed in --ped mode.");
             }
@@ -840,7 +853,7 @@ pub fn main(args: Vec<OsString>) -> Result<()> {
                 max_coverage: a.max_coverage,
                 tag,
                 read_list_filename: a.read_list_filename,
-                use_supplementary: a.use_supplementary,
+                use_supplementary: a.use_supplementary || a.accuracy,
                 supplementary_distance_threshold: a.supplementary_distance_threshold,
                 command_line: Some(command_line),
                 threads: a.threads,
@@ -858,6 +871,7 @@ pub fn main(args: Vec<OsString>) -> Result<()> {
                 include_homozygous: a.include_homozygous,
                 default_gq: a.default_gq,
                 gl_regularizer: a.gl_regularizer,
+                accuracy: a.accuracy,
                 gtchange_list_filename: a.gtchange_list_filename,
             })
         }

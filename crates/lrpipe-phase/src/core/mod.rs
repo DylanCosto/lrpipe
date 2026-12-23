@@ -1,4 +1,5 @@
-//! Ports of WhatsHap's C++ core (`src/*.cpp`).
+//! Ports of WhatsHap's C++ core (`src/*.cpp`), and `allreads`, which is not one.
+pub mod allreads;
 pub mod dp;
 pub mod genotype;
 pub mod genotypedp;

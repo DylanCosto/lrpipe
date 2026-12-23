@@ -9,8 +9,8 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::core::genotype::{Genotype, PhredGenotypeLikelihoods};
 use crate::core::pedigree::Pedigree;
-use crate::core::read::ReadSet;
-use crate::core::{dp, hapchat, heuristic};
+use crate::core::read::{ALT_ALLELE, REF_ALLELE, Read, ReadSet};
+use crate::core::{allreads, dp, hapchat, heuristic};
 use crate::fasta::Fasta;
 use crate::graph::ComponentFinder;
 use crate::memory::{self, ChromosomeUsage, FinishOnDrop, MemoryScheduler};
@@ -81,6 +81,8 @@ pub struct PhaseOptions {
     pub default_gq: i32,
     pub gl_regularizer: Option<f64>,
     pub gtchange_list_filename: Option<String>,
+    /// `--accuracy`: not WhatsHap's output but the most accurate phasing
+    pub accuracy: bool,
 }
 
 /// `NumericSampleIds`: ids are assigned in order of first use.
@@ -744,6 +746,23 @@ fn phase_chromosome(shared: &Shared, worker: &mut Worker, variant_table: Variant
         assert!(family.len() == 1 || !trios.is_empty());
         let (homozygous_positions, mut phasable) =
             find_phaseable_variants(family, opts.include_homozygous, trios, &variant_table)?;
+        // Families, uncertain genotypes and the other algorithms, where asked for, are solved as ever.
+        if opts.accuracy && family.len() == 1 && !opts.distrust_genotypes && opts.algorithm == Algorithm::WhatsHap {
+            let sample = &family[0];
+            let (readset, _) = worker.read(shared, &chromosome, &phasable.variants, sample)?;
+            let (superread_set, blocks) =
+                worker.timers.time("phase", || shared.pool.install(|| phase_all_reads(&readset)))?;
+            log_component_stats(&blocks, blocks.len());
+            if opts.recombination_list_filename.is_some() {
+                recombination_lists.push(recombination_list(&chromosome, &[], &HashMap::new(), &[], &[], &[])?.0);
+            }
+            if opts.read_list_filename.is_some() {
+                read_list_lines.extend(all_reads_list(&readset, &superread_set, &blocks, ids));
+            }
+            superreads.push((sample.clone(), superread_set));
+            components.insert(sample.clone(), blocks);
+            continue;
+        }
         let mut readsets: Vec<ReadSet> = Vec::new();
         for sample in family {
             let (readset, vcf_source_ids) = worker.read(shared, &chromosome, &phasable.variants, sample)?;
@@ -897,6 +916,64 @@ fn phase_chromosome(shared: &Shared, worker: &mut Worker, variant_table: Variant
         }
     }
     Ok(ChromResult { chromosome, superreads, components, read_list_lines, recombination_lists })
+}
+
+/// Phases one sample's heterozygous variants for accuracy (`--accuracy`) with every read that
+/// covers at least two of them, in place of the read selection and the dynamic program (see
+/// [`allreads`]). Gives the two super reads, and each position's block by its leftmost position.
+fn phase_all_reads(readset: &ReadSet) -> Result<(ReadSet, HashMap<i32, i32>)> {
+    let positions = readset.get_positions();
+    let phases = allreads::solve(readset, &positions, &allreads::Settings::default());
+    log::info!("Phased {} of {} variants covered by reads", phases.len(), positions.len());
+    let mut copies = [0, 1].map(|copy| Read::new(&format!("superread_{copy}_0"), -1, -1, 0));
+    let mut blocks = HashMap::with_capacity(phases.len());
+    for (variant, phase) in phases {
+        let position = positions[variant];
+        let quality = (phase.support * 10.0 / std::f64::consts::LN_10) as i32;
+        let other = if phase.first_allele == REF_ALLELE { ALT_ALLELE } else { REF_ALLELE };
+        copies[0].add_variant(position, phase.first_allele, quality);
+        copies[1].add_variant(position, other, quality);
+        blocks.insert(position, positions[phase.block]);
+    }
+    let mut superreads = ReadSet::new();
+    for copy in copies {
+        superreads.add(copy)?;
+    }
+    Ok((superreads, blocks))
+}
+
+/// The lines of `--output-read-list` for [`phase_all_reads`]: the reads that cover a phased
+/// variant, on the copy that most of their alleles (by weight) are on.
+fn all_reads_list(
+    readset: &ReadSet,
+    superreads: &ReadSet,
+    blocks: &HashMap<i32, i32>,
+    ids: &NumericSampleIds,
+) -> Vec<String> {
+    let first_copy: HashMap<i32, i32> = superreads.get(0).variants.iter().map(|v| (v.position, v.allele)).collect();
+    let mut lines = Vec::new();
+    for read in readset.iter() {
+        // A read over the end of a block belongs to the first of its blocks.
+        let Some(&block) = read.variants.iter().find_map(|v| blocks.get(&v.position)) else { continue };
+        let on_first: i64 = read
+            .variants
+            .iter()
+            .filter(|v| blocks.get(&v.position) == Some(&block))
+            .map(|v| if first_copy[&v.position] == v.allele { i64::from(v.quality) } else { -i64::from(v.quality) })
+            .sum();
+        lines.push(format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            read.name,
+            read.source_id,
+            ids.name(read.sample_id),
+            block + 1,
+            u8::from(on_first < 0),
+            read.len(),
+            read.first_position() + 1,
+            read.last_position() + 1
+        ));
+    }
+    lines
 }
 
 /// `write_recombination_list`: file contents and number of events. (Python's
