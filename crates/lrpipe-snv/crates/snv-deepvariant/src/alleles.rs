@@ -8,6 +8,10 @@ use crate::regions::Interval;
 /// The base quality below which what a read shows is not counted.
 const MIN_BASE_QUALITY: u8 = 10;
 
+/// The aligned bases that are compared with the reference's at once: most stretches of so many have
+/// no other base.
+const STRETCH: usize = 32;
+
 /// Reads that must agree on an allele.
 const MIN_COUNT: u32 = 2;
 
@@ -282,20 +286,30 @@ impl AlleleCounts {
         for (((count, &base), &quality), &expected) in counts.iter_mut().zip(bases).zip(qualities).zip(reference) {
             *count += u16::from(base == expected && quality >= MIN_BASE_QUALITY && is_canonical(base));
         }
-        for (i, (&base, &expected)) in bases.iter().zip(reference).enumerate() {
-            if base != expected && is_canonical(base) {
-                self.unsorted.push(Observed {
-                    at: (first + i) as u32,
-                    read: id,
-                    from: 0,
-                    len: 0,
-                    base,
-                    kind: Kind::Substitution,
-                    low_quality: qualities[i] < MIN_BASE_QUALITY,
-                    quality: qualities[i],
-                });
+        let mut add_substitutions = |from: usize, bases: &[u8], reference: &[u8]| {
+            for (i, (&base, &expected)) in (from..).zip(bases.iter().zip(reference)) {
+                if base != expected && is_canonical(base) {
+                    self.unsorted.push(Observed {
+                        at: (first + i) as u32,
+                        read: id,
+                        from: 0,
+                        len: 0,
+                        base,
+                        kind: Kind::Substitution,
+                        low_quality: qualities[i] < MIN_BASE_QUALITY,
+                        quality: qualities[i],
+                    });
+                }
+            }
+        };
+        let ((stretches, last), (expected, last_expected)) =
+            (bases.as_chunks::<STRETCH>(), reference.as_chunks::<STRETCH>());
+        for (n, (bases, expected)) in stretches.iter().zip(expected).enumerate() {
+            if bases != expected {
+                add_substitutions(n * STRETCH, bases, expected);
             }
         }
+        add_substitutions(len - last.len(), last, last_expected);
     }
 
     /// Orders the alleles by position, keeping the reads' order at each.
