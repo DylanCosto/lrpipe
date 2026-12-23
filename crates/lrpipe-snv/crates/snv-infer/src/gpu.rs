@@ -497,6 +497,8 @@ impl<T: DeviceRepr + ValidAsZeroBits> Buffer<T> {
     /// The buffer with room for at least `len` values.
     fn ensure(&mut self, stream: &Arc<CudaStream>, len: usize) -> Result<&mut CudaSlice<T>, Error> {
         if self.slice.as_ref().is_none_or(|s| s.len() < len) {
+            // Kernels that were queued may still use the old one.
+            stream.synchronize().map_err(backend)?;
             self.slice = None;
             self.slice = Some(stream.alloc_zeros(len.max(1)).map_err(backend)?);
         }
@@ -548,22 +550,43 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> Staging<T> {
     /// Queues a copy of `values` to `dst` on the stream; the stream must be synchronized before
     /// the next call.
     fn upload(&mut self, stream: &Arc<CudaStream>, values: &[T], dst: DevicePointer) -> Result<(), Error> {
-        let pinned = self.ensure(stream, values.len())?.as_mut_slice().map_err(backend)?;
-        let pinned = &mut pinned[..values.len()];
-        pinned.copy_from_slice(values);
+        self.upload_parts(stream, &[values], dst)
+    }
+
+    /// [`upload`](Self::upload) of all `parts`, one after another.
+    fn upload_parts(&mut self, stream: &Arc<CudaStream>, parts: &[&[T]], dst: DevicePointer) -> Result<(), Error> {
+        let len = parts.iter().map(|part| part.len()).sum();
+        let pinned = &mut self.ensure(stream, len)?.as_mut_slice().map_err(backend)?[..len];
+        let mut rest = &mut *pinned;
+        for part in parts {
+            let (to, after) = rest.split_at_mut(part.len());
+            to.copy_from_slice(part);
+            rest = after;
+        }
         // SAFETY: `pinned` is page-locked and stays untouched until the stream is synchronized;
-        // the caller's `dst` holds `values.len()` values.
+        // the caller's `dst` holds `len` values.
         unsafe { cudarc::driver::result::memcpy_htod_async(dst, pinned, stream.cu_stream()) }.map_err(backend)
     }
 
     /// Copies `len` values from `src` once the stream has run up to here.
     fn download(&mut self, stream: &Arc<CudaStream>, src: DevicePointer, len: usize) -> Result<Vec<T>, Error> {
-        let pinned = &mut self.ensure(stream, len)?.as_mut_slice().map_err(backend)?[..len];
-        // SAFETY: `pinned` is page-locked and read only after the stream is synchronized below;
-        // the caller's `src` holds `len` values.
-        unsafe { cudarc::driver::result::memcpy_dtoh_async(pinned, src, stream.cu_stream()) }.map_err(backend)?;
+        self.queue(stream, src, len)?;
         stream.synchronize().map_err(backend)?;
-        Ok(pinned.to_vec())
+        Ok(self.read(len)?.to_vec())
+    }
+
+    /// Queues a copy of `len` values from `src` on the stream.
+    fn queue(&mut self, stream: &Arc<CudaStream>, src: DevicePointer, len: usize) -> Result<(), Error> {
+        let pinned = &mut self.ensure(stream, len)?.as_mut_slice().map_err(backend)?[..len];
+        // SAFETY: `pinned` is page-locked and [`read`](Self::read) only after the stream has come
+        // this far; the caller's `src` holds `len` values.
+        unsafe { cudarc::driver::result::memcpy_dtoh_async(pinned, src, stream.cu_stream()) }.map_err(backend)
+    }
+
+    /// The `len` values that were [`queue`](Self::queue)d last, which the stream must have copied.
+    fn read(&mut self, len: usize) -> Result<&[T], Error> {
+        let pinned = self.pinned.as_mut().ok_or_else(|| backend("nothing was copied"))?;
+        Ok(&pinned.as_mut_slice().map_err(backend)?[..len])
     }
 }
 

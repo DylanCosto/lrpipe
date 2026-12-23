@@ -1,8 +1,10 @@
 //! DeepVariant's main network on the GPU.
 
+use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::Arc;
 
-use cudarc::driver::PushKernelArg;
+use cudarc::driver::{CudaEvent, CudaStream, PushKernelArg};
 
 use super::{
     Activation, Buffer, DeviceConv, DeviceDense, DevicePointer, Direction, Gpu, Maps, NULL, Rounding, Staging, backend,
@@ -15,17 +17,37 @@ use crate::inception::{CLASSES, IMAGE_LEN, IMAGE_SHAPE, Layer, Network, Pooling}
 #[derive(Debug)]
 pub struct GpuImageModel {
     gpu: Gpu,
+    /// Copies images to the device while the network runs on the others.
+    copies: Arc<CudaStream>,
     network: Network<DeviceConv>,
     classes: DeviceDense,
     buffers: Buffers,
+    /// Batches that have not been asked about, in the order they were begun.
+    begun: VecDeque<Batch>,
+    /// The memory of batches that are finished.
+    spare: Vec<Ends>,
 }
 
-/// Memory reused across calls.
+/// Images that were given to the GPU.
 #[derive(Debug)]
-struct Buffers {
+struct Batch {
+    count: usize,
+    ends: Ends,
+    /// The end of the copy of their probabilities.
+    done: CudaEvent,
+}
+
+/// Where a batch's images start and its probabilities end.
+#[derive(Debug)]
+struct Ends {
     upload: Staging<u8>,
-    download: Staging<f32>,
     images: Buffer<u8>,
+    download: Staging<f32>,
+}
+
+/// Memory that every batch goes through, one after another.
+#[derive(Debug, Default)]
+struct Buffers {
     maps: [Buffer<f32>; 2],
     pooled: Buffer<f32>,
     chain: [Buffer<f32>; 2],
@@ -42,6 +64,10 @@ const BRANCH_VALUES: usize = 10 * 16 * 96;
 /// Images that go through the network together at most: 2 GB of maps. More would not be faster, and
 /// a grid of the first convolution's blocks has room for little more.
 const BATCH: usize = 1024;
+
+/// Batches that are under way at once in [`GpuImageModel::predict`]: one that the network runs on,
+/// and one that is copied to the device.
+const UNDER_WAY: usize = 2;
 
 impl GpuImageModel {
     /// Loads the network from its SavedModel, the directory `path`, onto CUDA device `device`.
@@ -63,18 +89,15 @@ impl GpuImageModel {
             let rounding = std::mem::replace(&mut rounding, Rounding::Tf32);
             DeviceConv::from_layer(&gpu, &layer, rounding)
         })?;
-        let buffers = Buffers {
-            upload: Staging::new(Direction::ToDevice),
-            download: Staging::new(Direction::ToHost),
-            images: Buffer::default(),
-            maps: Default::default(),
-            pooled: Buffer::default(),
-            chain: Default::default(),
-            means: Buffer::default(),
-            logits: Buffer::default(),
-            probabilities: Buffer::default(),
-        };
-        Ok(Self { classes: DeviceDense::new(&gpu, &network.classes)?, gpu, network, buffers })
+        Ok(Self {
+            classes: DeviceDense::new(&gpu, &network.classes)?,
+            copies: gpu.stream.context().new_stream().map_err(backend)?,
+            gpu,
+            network,
+            buffers: Buffers::default(),
+            begun: VecDeque::new(),
+            spare: Vec::new(),
+        })
     }
 
     /// The probabilities of the reference, one alternate allele and two for each of `images`,
@@ -85,19 +108,67 @@ impl GpuImageModel {
     /// [`Error::InputLength`] if `images` is not a whole number of images, and [`Error::Backend`]
     /// if the GPU fails.
     pub fn predict(&mut self, images: &[u8]) -> Result<Vec<[f32; CLASSES]>, Error> {
-        if !images.len().is_multiple_of(IMAGE_LEN) {
-            return Err(Error::InputLength { len: images.len(), tensor_len: IMAGE_LEN });
-        }
-        let stream = self.gpu.stream.clone();
         let mut probabilities = Vec::with_capacity(images.len() / IMAGE_LEN);
         for images in images.chunks(BATCH * IMAGE_LEN) {
-            let n = images.len() / IMAGE_LEN;
-            let on_device = self.buffers.images.ptr(&stream, images.len())?;
-            self.buffers.upload.upload(&stream, images, on_device)?;
-            let on_device = self.forward(on_device, n)?;
-            let found = self.buffers.download.download(&stream, on_device, n * CLASSES)?;
-            probabilities.extend_from_slice(found.as_chunks().0);
+            if self.begun.len() == UNDER_WAY {
+                probabilities.extend(self.finish()?);
+            }
+            self.begin(&[images])?;
         }
+        while !self.begun.is_empty() {
+            probabilities.extend(self.finish()?);
+        }
+        Ok(probabilities)
+    }
+
+    /// Begins to look at a batch of images, the parts of `images` one after another, and returns
+    /// before the GPU is done. [`finish`](Self::finish) has the answers.
+    ///
+    /// The images are on their way to the GPU while it looks at the batch before, so that it need
+    /// not wait for them if there are always two batches under way. All of a batch should be no
+    /// more than 1,024 images.
+    ///
+    /// # Errors
+    ///
+    /// As [`predict`](Self::predict).
+    pub fn begin(&mut self, images: &[&[u8]]) -> Result<(), Error> {
+        let len = images.iter().map(|part| part.len()).sum();
+        if images.iter().any(|part| !part.len().is_multiple_of(IMAGE_LEN)) {
+            return Err(Error::InputLength { len, tensor_len: IMAGE_LEN });
+        }
+        let mut ends = self.spare.pop().unwrap_or_else(|| Ends {
+            upload: Staging::new(Direction::ToDevice),
+            images: Buffer::default(),
+            download: Staging::new(Direction::ToHost),
+        });
+        let count = len / IMAGE_LEN;
+        let on_device = ends.images.ptr(&self.copies, len)?;
+        ends.upload.upload_parts(&self.copies, images, on_device)?;
+        self.gpu.stream.join(&self.copies).map_err(backend)?;
+        let found = self.forward(on_device, count)?;
+        ends.download.queue(&self.gpu.stream, found, count * CLASSES)?;
+        let done = self.gpu.stream.record_event(None).map_err(backend)?;
+        self.begun.push_back(Batch { count, ends, done });
+        Ok(())
+    }
+
+    /// The batches that were begun and not finished.
+    #[must_use]
+    pub fn under_way(&self) -> usize {
+        self.begun.len()
+    }
+
+    /// Waits for the batch that was begun first, and returns what [`predict`](Self::predict) does
+    /// of its images: nothing if none is under way.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Backend`] if the GPU fails.
+    pub fn finish(&mut self) -> Result<Vec<[f32; CLASSES]>, Error> {
+        let Some(Batch { count, mut ends, done }) = self.begun.pop_front() else { return Ok(Vec::new()) };
+        done.synchronize().map_err(backend)?;
+        let probabilities = ends.download.read(count * CLASSES)?.as_chunks().0.to_vec();
+        self.spare.push(ends);
         Ok(probabilities)
     }
 
