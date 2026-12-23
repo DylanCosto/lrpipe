@@ -10,3 +10,8 @@ libtorch:
 - `libtorch_full_alignment_55.f32`: the same at 55 rows (HiFi), 2 candidates.
 
 The Rust networks are held to 1e-4 of them.
+
+`jax_small_model.f32` are the probabilities JAX 0.4.35 computed on 24 cores for a network of the
+sizes of DeepVariant's small model with synthetic weights, in batches of 1, 2, 5, 6, 48, 49, 50,
+73, 97 and 128 rows of 3 classes: written by `tools/oracle_small_model.py` in DeepVariant 1.10.0's
+image. The Rust network gives the same bits.
