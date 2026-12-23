@@ -10,8 +10,11 @@
 //! overflow) are reproduced, with their saturating arithmetic: on x86-64 with a faster way to the
 //! lazy-F loop's values (`x86`), on aarch64 with the NEON counterparts of the SSE2 instructions
 //! lane for lane (`neon`), elsewhere emulated lane by lane (`lanes`), which the tests check them
-//! against.
+//! against. Most of release 1.2.5's alignments are found in less time where that is sure to give the
+//! same (`textbook`).
 
+#[cfg(target_arch = "x86_64")]
+mod textbook;
 mod trace;
 #[cfg(target_arch = "x86_64")]
 mod x86;
@@ -126,22 +129,103 @@ impl Aligner {
         let some: Vec<usize> = (0..queries.len()).filter(|&i| !queries[i].is_empty()).collect();
         let reads: Vec<Vec<i8>> =
             some.iter().map(|&i| queries[i].iter().map(|&base| translate(base)).collect()).collect();
-        for ((&i, read), ends) in some.iter().zip(&reads).zip(Ends::find_each(&reads, &self.reference, &self.matrix)) {
-            if ends.score == 0 || ends.score > ends.backward_score {
-                continue;
-            }
-            let Some(mut ops) = ends.trace(read, &self.reference, &self.matrix, Release::V1_2_5) else { continue };
-            // A traceback that starts in a gap leaves an empty match behind it.
-            ops.retain(|&(_, len)| len > 0);
-            alignments[i] = Some(LocalAlignment {
-                score: ends.score,
-                ref_begin: ends.ref_begin as u32,
-                query_begin: ends.read_begin as u32,
-                query_end: ends.read_end as u32,
-                ops,
-            });
+        let (some, reads) = self.align_by_the_textbook(some, reads, &mut alignments);
+        for (&i, alignment) in some.iter().zip(self.align_by_the_library(&reads)) {
+            alignments[i] = alignment;
         }
         alignments
+    }
+
+    /// What release 1.2.5 finds for `reads`, by its own three passes.
+    fn align_by_the_library(&self, reads: &[Vec<i8>]) -> Vec<Option<LocalAlignment>> {
+        let align = |(read, ends): (&Vec<i8>, Ends)| {
+            if ends.score == 0 || ends.score > ends.backward_score {
+                return None;
+            }
+            self.between(&ends, read)
+        };
+        reads.iter().zip(Ends::find_each(reads, &self.reference, &self.matrix)).map(align).collect()
+    }
+
+    /// Finds for `reads` what the library does, in less time, and puts it into `alignments` at the
+    /// places in `some`. Returns those that only the library's passes can tell.
+    #[cfg(target_arch = "x86_64")]
+    fn align_by_the_textbook(
+        &self,
+        some: Vec<usize>,
+        reads: Vec<Vec<i8>>,
+        alignments: &mut [Option<LocalAlignment>],
+    ) -> (Vec<usize>, Vec<Vec<i8>>) {
+        let found = textbook::find_each(&reads, &self.reference);
+        let is_left = |((i, read), ends): &((usize, Vec<i8>), Option<Ends>)| {
+            let Some(ends) = ends else { return true };
+            if ends.score == 0 {
+                return false;
+            }
+            let Some(alignment) = self.between(ends, read) else { return true };
+            let is_seen = self.is_seen_by_the_library(&alignment, ends, read);
+            if is_seen {
+                alignments[*i] = Some(alignment);
+            }
+            !is_seen
+        };
+        some.into_iter().zip(reads).zip(found).filter(is_left).map(|(left, _)| left).unzip()
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn align_by_the_textbook(
+        &self,
+        some: Vec<usize>,
+        reads: Vec<Vec<i8>>,
+        _alignments: &mut [Option<LocalAlignment>],
+    ) -> (Vec<usize>, Vec<Vec<i8>>) {
+        (some, reads)
+    }
+
+    /// The alignment between `ends`, or `None` where release 1.2.5 reports a failure.
+    fn between(&self, ends: &Ends, read: &[i8]) -> Option<LocalAlignment> {
+        let mut ops = ends.trace(read, &self.reference, &self.matrix, Release::V1_2_5)?;
+        // A traceback that starts in a gap leaves an empty match behind it.
+        ops.retain(|&(_, len)| len > 0);
+        Some(LocalAlignment {
+            score: ends.score,
+            ref_begin: ends.ref_begin as u32,
+            query_begin: ends.read_begin as u32,
+            query_end: ends.read_end as u32,
+            ops,
+        })
+    }
+
+    /// Whether no pass of the library can overlook an alignment between `ends`, which score the most
+    /// there is: its operations do score that much, and have no insertion beside a deletion.
+    #[cfg(target_arch = "x86_64")]
+    fn is_seen_by_the_library(&self, alignment: &LocalAlignment, ends: &Ends, read: &[i8]) -> bool {
+        let (mut r, mut q) = (ends.ref_begin as usize, ends.read_begin as usize);
+        let (mut score, mut was_gap) = (0, false);
+        for &(op, len) in &alignment.ops {
+            let len = len as usize;
+            let is_gap = op != b'M';
+            if is_gap && was_gap {
+                return false;
+            }
+            was_gap = is_gap;
+            if is_gap {
+                score -= i32::from(GAP_OPEN) + i32::from(GAP_EXTEND) * (len as i32 - 1);
+                if op == b'I' {
+                    q += len
+                } else {
+                    r += len
+                }
+                continue;
+            }
+            let (Some(bases), Some(others)) = (read.get(q..q + len), self.reference.get(r..r + len)) else {
+                return false;
+            };
+            let same = bases.iter().zip(others).filter(|&(a, b)| a == b && *a < 4).count();
+            score += i32::from(MATCH) * same as i32 - i32::from(MISMATCH) * (len - same) as i32;
+            (r, q) = (r + len, q + len);
+        }
+        score == i32::from(ends.score) && (r, q) == (ends.ref_end as usize + 1, ends.read_end as usize + 1)
     }
 }
 
@@ -722,6 +806,7 @@ fn is_too_much_for_bytes(read: &[i8], reference: &[i8], matrix: &[i8; N * N], bi
 }
 
 /// Where the best alignment starts and ends, and its score on the way there and back.
+#[derive(Debug, Clone, Copy, Default)]
 struct Ends {
     score: u16,
     backward_score: u16,
@@ -729,6 +814,8 @@ struct Ends {
     ref_end: i32,
     read_begin: i32,
     read_end: i32,
+    /// Whether they are the textbook's: no alignment that ends there scores as much and starts later.
+    is_textbook: bool,
 }
 
 impl Ends {
@@ -788,6 +875,7 @@ impl Ends {
                     ref_end: last.reference,
                     read_begin: last.read - first.read,
                     read_end: last.read,
+                    is_textbook: false,
                 }
             })
             .collect()
@@ -800,7 +888,8 @@ impl Ends {
         if release == Release::V1_2_5 {
             let aligned = &reference[self.ref_begin as usize..=self.ref_end as usize];
             let read = &read[self.read_begin as usize..=self.read_end as usize];
-            if let Some(ops) = trace::trace(aligned, read, i32::from(self.score)) {
+            let trace = if self.is_textbook { trace::trace_the_best } else { trace::trace };
+            if let Some(ops) = trace(aligned, read, i32::from(self.score)) {
                 return Some(ops);
             }
         }
@@ -1203,6 +1292,31 @@ mod tests {
             }
         }
         assert!(checked > 10_000 && overflowing > 1000, "{checked} passes, {overflowing} too much for bytes");
+    }
+
+    /// The quick way to release 1.2.5's alignments gives those of its own passes, which a few reads
+    /// are left to: such as have bases put for others, an insertion beside a deletion.
+    #[test]
+    fn the_quick_way_finds_what_the_library_does() {
+        let mut random = Random::new(0xbb67_ae85_84ca_a73b);
+        let (mut checked, mut left_to_it) = (0, 0);
+        for _ in 0..4000 {
+            let most = if random.below(20) == 0 { 3000 } else { 300 };
+            let aligner = Aligner { reference: random.reference(most), matrix: score_matrix() };
+            let reads: Vec<Vec<i8>> = (0..1 + random.below(9)).map(|_| random.read(&aligner.reference)).collect();
+            let wanted = aligner.align_by_the_library(&reads);
+            let letters: Vec<Vec<u8>> =
+                reads.iter().map(|read| read.iter().map(|&code| b"ACGTN"[code as usize]).collect()).collect();
+            let queries: Vec<&[u8]> = letters.iter().map(Vec::as_slice).collect();
+            assert_eq!(aligner.align_each_1_2_5(&queries), wanted, "{:?} {reads:?}", aligner.reference);
+            checked += reads.len();
+            left_to_it += aligner
+                .align_by_the_textbook((0..reads.len()).collect(), reads, &mut vec![None; queries.len()])
+                .0
+                .len();
+        }
+        assert!(checked > 15_000 && left_to_it > 100, "{checked} reads, {left_to_it} left to the library's passes");
+        assert!(left_to_it * 2 < checked || !cfg!(target_arch = "x86_64"), "{left_to_it} of {checked}");
     }
 
     /// Several reads at once give what each alone does, empty ones and unlike ones among them.
