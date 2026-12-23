@@ -44,11 +44,18 @@ const CHUNK_BASES: u32 = 500_000;
 const MAX_GAP: u32 = 20_000;
 
 /// How many chunks a worker the workers may be ahead of the files: what is called waits in memory
-/// until everything before it is written.
-const AHEAD: usize = 4;
+/// until everything before it is written, about two megabytes a chunk. Where a genome's repeats are
+/// aligned to one place, a chunk can take as long as hundreds of others.
+const AHEAD: usize = 32;
 
 /// The images that are drawn as one piece of work, or a few more.
 const PIECE: usize = 64;
+
+/// The images of a piece where each could show any of very many reads.
+const SMALL_PIECE: usize = 8;
+
+/// The reads a partition usually has at most.
+const USUAL_READS: usize = 200;
 
 /// The stack of a thread: one that waits for others to finish its work takes up theirs meanwhile.
 const STACK: usize = 16 << 20;
@@ -340,12 +347,14 @@ struct Unsure {
     sets: Vec<AlleleSet>,
 }
 
-/// Splits `unsure` into pieces of [`PIECE`] images or a few more.
-fn pieces(unsure: &[Unsure]) -> Vec<&[Unsure]> {
+/// Splits `unsure`, the sites of a partition with so many `reads`, into pieces of [`PIECE`] images
+/// or a few more, or of fewer where an image is more work.
+fn pieces(unsure: &[Unsure], reads: usize) -> Vec<&[Unsure]> {
+    let enough = (PIECE * USUAL_READS / reads.max(1)).clamp(SMALL_PIECE, PIECE);
     let mut images = 0;
     let is_together = |one: &Unsure, _: &Unsure| {
         images += one.sets.len();
-        let is_enough = images >= PIECE;
+        let is_enough = images >= enough;
         if is_enough {
             images = 0;
         }
@@ -516,7 +525,7 @@ impl Caller<'_> {
         clock.lap(Step::SmallModel);
 
         let draw = |unsure| self.draw(unsure, &sites, reads, phases, bases);
-        let pieces = pieces(&unsure).into_par_iter().map(draw).collect::<Result<_>>()?;
+        let pieces = pieces(&unsure, reads.len()).into_par_iter().map(draw).collect::<Result<_>>()?;
         for Site { candidate, .. } in &mut sites {
             // What only the steps so far needed.
             candidate.support = Vec::new();
@@ -703,11 +712,15 @@ mod tests {
             let set = AlleleSet::all(1).next().expect("one allele");
             images.iter().enumerate().map(|(site, &n)| Unsure { site, sets: vec![set; n] }).collect()
         };
-        let sizes = |images: &[usize]| -> Vec<usize> { pieces(&unsure(images)).iter().map(|p| p.len()).collect() };
-        assert!(sizes(&[]).is_empty());
-        assert_eq!(sizes(&[1, 3]), [2]);
-        assert_eq!(sizes(&[1; 130]), [64, 64, 2]);
-        assert_eq!(sizes(&[60, 3, 6, 64, 1]), [3, 1, 1]);
+        let sizes = |images: &[usize], reads| -> Vec<usize> {
+            pieces(&unsure(images), reads).iter().map(|p| p.len()).collect()
+        };
+        assert!(sizes(&[], 0).is_empty());
+        assert_eq!(sizes(&[1, 3], 30), [2]);
+        assert_eq!(sizes(&[1; 130], 200), [64, 64, 2]);
+        assert_eq!(sizes(&[60, 3, 6, 64, 1], 30), [3, 1, 1]);
+        assert_eq!(sizes(&[1; 40], 800), [16, 16, 8]);
+        assert_eq!(sizes(&[1; 20], 100_000), [8, 8, 4]);
     }
 
     #[test]
