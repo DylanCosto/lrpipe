@@ -10,9 +10,11 @@
 //! [`IndexedReads::sample_tag`] looks for a tag (the `HP` of haplotagged reads) in records from
 //! several contigs, without reading the rest. [`haplotags`] reads the haplotypes a haplotag list
 //! assigns reads, for tagging them as `haplotag` would without writing the alignments again.
+//! [`bam_index`] indexes BAMs, on several threads or while they are written.
 //! [`regions`] reads a BED file of regions that a tool is restricted to. [`progress`] reports how
 //! far a tool has got to `lrpipe run`'s display. [`version`] is what the programs call themselves.
 
+pub mod bam_index;
 pub mod haplotags;
 pub mod par;
 pub mod progress;
