@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Compares snv-realign's SSW and de Bruijn graph ports with Clair3's C/C++ code on random
-# inputs: builds tools/ssw_harness.cpp and tools/dbg_harness.cpp against REALIGN_DIR (Clair3's
-# preprocess/realign; the graph needs Boost headers in BOOST_INCLUDE), then runs the opt-in
-# tests of crates/snv-realign.
+# Compares the ports of SSW (snv-ssw) and of the de Bruijn graph (snv-realign) with Clair3's
+# C/C++ code on random inputs: builds tools/ssw_harness.cpp and tools/dbg_harness.cpp against
+# REALIGN_DIR (Clair3's preprocess/realign; the graph needs Boost headers in BOOST_INCLUDE),
+# then runs the opt-in tests of crates/snv-ssw and crates/snv-realign.
 #
 # usage: parity_realign.sh REALIGN_DIR OUTDIR [CASES]
 set -eu
@@ -19,4 +19,4 @@ python3 "$HERE/tools/make_realign_cases.py" dbg "$((N / 5))" 11 > "$OUT/dbg_case
 cd "$HERE"
 SNV_SSW_CASES=$OUT/ssw_cases.tsv SNV_SSW_EXPECTED=$OUT/ssw_expected.tsv \
 SNV_DBG_CASES=$OUT/dbg_cases.tsv SNV_DBG_EXPECTED=$OUT/dbg_expected.tsv \
-  cargo test --release -p snv-realign -- matches_the
+  cargo test --release -p snv-ssw -p snv-realign -- matches_the

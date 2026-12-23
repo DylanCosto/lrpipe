@@ -19,7 +19,7 @@ use flate2::read::MultiGzDecoder;
 /// The analysis an input VCF comes from, in the order its records come at one position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Source {
-    /// lrpipe snv (Clair3): SNVs and indels.
+    /// lrpipe snv (Clair3, or DeepVariant): SNVs and indels.
     Snv,
     /// lrpipe sv (Sniffles2): structural variants.
     Sv,
@@ -51,10 +51,13 @@ pub struct Input {
     pub path: PathBuf,
 }
 
-/// The `INFO/SOURCE` definition.
-const SOURCE_INFO: &str = "##INFO=<ID=SOURCE,Number=1,Type=String,Description=\"lrpipe analysis that called the \
-                           record: snv (lrpipe snv, Clair3), sv (lrpipe sv, Sniffles2), cnv (lrpipe cnv, Spectre) \
-                           or tr (lrpipe tr)\">";
+/// The `INFO/SOURCE` definition, with SNVs and indels called as `snv_caller` calls them.
+fn source_info(snv_caller: &str) -> String {
+    format!(
+        "##INFO=<ID=SOURCE,Number=1,Type=String,Description=\"lrpipe analysis that called the record: snv (lrpipe snv, \
+         {snv_caller}), sv (lrpipe sv, Sniffles2), cnv (lrpipe cnv, Spectre) or tr (lrpipe tr)\">"
+    )
+}
 
 /// Writes `inputs` as one VCF to `output` (`.vcf.gz`, with a `.tbi` beside it), for `sample`,
 /// with the contigs of `reference`'s `.fai`.
@@ -298,6 +301,8 @@ struct Header {
     seen: HashMap<(Kind, String), (String, String)>,
     /// The inputs' other header lines, prefixed with their source.
     other: Vec<String>,
+    /// Whether the SNVs' and indels' header says that DeepVariant's networks called them.
+    deepvariant: bool,
 }
 
 impl Header {
@@ -344,6 +349,8 @@ impl Header {
                 || meta.starts_with("contig=")
                 || meta.starts_with("reference="))
             {
+                self.deepvariant |=
+                    input.source == Source::Snv && meta.starts_with("source=") && meta.contains("DeepVariant");
                 self.other.push(format!("##{source}_{meta}"));
             }
         }
@@ -362,7 +369,7 @@ impl Header {
                 writeln!(out, "{line}")?;
             }
             if kind == Kind::Info {
-                writeln!(out, "{SOURCE_INFO}")?;
+                writeln!(out, "{}", source_info(if self.deepvariant { "DeepVariant" } else { "Clair3" }))?;
             }
         }
         for line in &self.other {
@@ -497,6 +504,10 @@ mod tests {
         assert!(header.contains(&"##contig=<ID=chr2,length=2000>"));
         assert!(header.contains(&"##FORMAT=<ID=CNV_GQ,Number=1,Type=Float,Description=\"Genotype quality\">"));
         assert!(header.contains(&"##snv_source=Clair3"));
+        assert!(header.contains(
+            &"##INFO=<ID=SOURCE,Number=1,Type=String,Description=\"lrpipe analysis that called the record: snv \
+              (lrpipe snv, Clair3), sv (lrpipe sv, Sniffles2), cnv (lrpipe cnv, Spectre) or tr (lrpipe tr)\">"
+        ));
         assert_eq!(header.iter().filter(|l| l.starts_with("##FILTER=<ID=PASS")).count(), 1);
         let records: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(
@@ -610,6 +621,19 @@ mod tests {
         assert_eq!(std::fs::read(&gz).expect("input"), b"\x1f\x8b not really");
         assert_eq!(listing(&dir), ["ref.fa", "ref.fa.fai", "x.vcf.gz"]);
         std::fs::remove_dir_all(&dir).expect("remove the test directory");
+    }
+
+    #[test]
+    fn the_source_definition_names_deepvariant_when_it_called() {
+        let mut header = Header::default();
+        let input = Input { source: Source::Snv, path: "snv.vcf".into() };
+        let vcf = "##fileformat=VCFv4.2\n##source=lrpipe-snv 1.0, calling as DeepVariant 1.10.0 does\n\
+                   #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n";
+        let text: Box<dyn BufRead> = Box::new(io::Cursor::new(vcf));
+        header.read(&input, &mut text.lines(), "S").expect("read");
+        let mut out = Vec::new();
+        header.write(&mut out, Path::new("ref.fa"), &[], "S").expect("written");
+        assert!(String::from_utf8(out).expect("UTF-8").contains("snv (lrpipe snv, DeepVariant), sv (lrpipe sv,"));
     }
 
     #[test]

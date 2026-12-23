@@ -31,7 +31,7 @@ pub fn is_default_contig(name: &str) -> bool {
 }
 
 /// `(name, length)` of each `.fai` row.
-fn fai_contigs(reference: &Path) -> Result<Vec<(String, i64)>> {
+pub(crate) fn fai_contigs(reference: &Path) -> Result<Vec<(String, i64)>> {
     let mut fai = reference.as_os_str().to_owned();
     fai.push(".fai");
     let text = fs::read_to_string(&fai).with_context(|| format!("reading {}", Path::new(&fai).display()))?;

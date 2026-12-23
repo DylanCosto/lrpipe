@@ -4,11 +4,11 @@
 
 use std::path::Path;
 
-use super::synthetic::{full_alignment_state, largest_difference, pileup_state};
-use super::{CpuFullAlignmentModel, CpuPileupModel, Weights};
+use super::synthetic::{first_rows, full_alignment_state, image_network, images, largest_difference, pileup_state};
+use super::{CpuFullAlignmentModel, CpuImageModel, CpuPileupModel, Weights};
 use crate::{
-    FULL_ALIGNMENT_CHANNELS, FULL_ALIGNMENT_OUTPUTS, FULL_ALIGNMENT_TENSOR_LEN, FullAlignmentModel, PILEUP_OUTPUTS,
-    PILEUP_TENSOR_LEN, PileupModel, Precision,
+    FULL_ALIGNMENT_CHANNELS, FULL_ALIGNMENT_OUTPUTS, FULL_ALIGNMENT_TENSOR_LEN, FullAlignmentModel, ImageBatch,
+    PILEUP_OUTPUTS, PILEUP_TENSOR_LEN, PileupModel, Precision,
 };
 
 /// How far the Rust networks may be from libtorch's: the same `float32` arithmetic, summed in
@@ -80,4 +80,21 @@ fn full_alignment_matches_libtorch() {
     let mut mixed = exact.with_precision(Precision::Mixed);
     let difference = largest_difference(&mixed.predict(&inputs).expect("rust"), &want);
     assert!(difference < 1e-2, "largest difference in mixed precision: {difference}");
+}
+
+#[test]
+fn an_image_need_not_have_its_empty_rows() {
+    let model = CpuImageModel::new(image_network());
+    // One batch of four images, and one of three.
+    let rows = [5, 100, 37, 1, 0, 98, 64];
+    let whole = images(&rows);
+    let expected = model.predict(ImageBatch::new(&[100; 7], &whole).expect("whole images"));
+    let first = first_rows(&whole, &rows);
+    assert_eq!(model.predict(ImageBatch::new(&rows, &first).expect("their first rows")), expected);
+
+    for (i, found) in expected.iter().enumerate() {
+        assert!((found.iter().sum::<f32>() - 1.0).abs() < 1e-6, "image {i}: {found:?}");
+        assert!(expected[..i].iter().all(|other| largest_difference(other, found) > 1e-3), "image {i}: {found:?}");
+    }
+    assert!(model.predict(ImageBatch::new(&[], &[]).expect("no images")).is_empty());
 }

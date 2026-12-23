@@ -92,8 +92,8 @@ lrpipe run --config site.toml --reads HG002.bam --sample HG002 --platform hifi -
   with 16 threads, or the peak measured when it last succeeded in the same output directory plus
   15% if that is higher; a stage that was stopped or failed did not reach its peak, so what it
   measured counts only where it is higher, without the 15%. The
-  estimates are lrpipe-snv's 13 GiB on HiFi and 14.5 on ONT, the read pass's 5 on HiFi and 7 with
-  ONT's bedMethyl, `lrpipe methyl`'s CpG tables' 2.5 on HiFi, and merge-reads' 0.5 and 0.25 for
+  estimates are lrpipe-snv's 13 GiB on HiFi (17 calling as DeepVariant) and 14.5 on ONT, the read
+  pass's 5 on HiFi and 7 with ONT's bedMethyl, `lrpipe methyl`'s CpG tables' 2.5 on HiFi, and merge-reads' 0.5 and 0.25 for
   each CRAM input (it streams: 0.13 GiB measured on two BAMs of HG003 ONT chr20), with room for lrpipe-snv's peak,
   which moves by 2 GiB from run to run. Fewer threads, or a smaller genome, need less, but a
   measured peak below the estimate does not lower it.
@@ -141,6 +141,9 @@ lrpipe run --config site.toml --reads HG002.bam --sample HG002 --platform hifi -
   in place of the one the site configuration gives or lrpipe chooses from the reads' header (see
   [Clair3's model](#clair3s-model)). `--model-mismatch warn` runs with a model that the header
   contradicts, which is otherwise an error.
+* `--snv-caller deepvariant` calls the SNVs and indels of PacBio HiFi reads as DeepVariant 1.10.0
+  does, with DeepVariant's own networks, instead of as Clair3 does (`clair3`, the default): see
+  [DeepVariant's calling](#deepvariants-calling).
 * Haplotypes: when the run phases the SNVs and indels (`phase`, by default), it haplotags the
   reads from them (the **haplotag** stage), and the SVs' phases, the tandem repeats' alleles
   and the CpG tables per haplotype follow that phasing: their haplotypes and phase sets are the
@@ -457,7 +460,8 @@ and methylation run alongside at a lower one (`nice` 10), taking the CPU lrpipe-
 while it waits on the GPU without slowing it. Stages start together as far as their expected
 memory fits.
 
-* **snv**: `lrpipe snv`, with the Clair3 model for the reads ([below](#clair3s-model)) and the sample's sex: no chrY
+* **snv**: `lrpipe snv`, with the Clair3 model for the reads ([below](#clair3s-model)), or with
+  [DeepVariant's](#deepvariants-calling) if that is asked for, and the sample's sex: no chrY
   calls in XX samples, and in XY ones haploid chrX and chrY calls outside the pseudo-autosomal
   regions, which lrpipe writes to `.lrpipe/par.bed` from the reference (GRCh38, GRCh37 or
   T2T-CHM13, by chrX's length; on another reference XY samples' chrX and chrY are called diploid,
@@ -590,6 +594,40 @@ The manifest's `snv_model` records the model's directory, how it was found (`--m
 weights are in `resources` (`ont_model`, `hifi_model`). The model directory is in the snv
 stage's command and its weights are the stage's inputs, so a run resumed with another model
 calls again.
+
+## DeepVariant's calling
+
+With `--snv-caller deepvariant` the snv stage calls PacBio HiFi reads of a human genome as
+DeepVariant 1.10.0 does ([`--caller deepvariant`](../lrpipe-snv#deepvariant)), on the CPU or an
+NVIDIA GPU. The other stages run as they do on Clair3's calls, on the same files:
+`snv/merge_output.vcf.gz`, with `--gvcf` its gVCF, and with `phase` the calls phased by
+lrpipe-phase, `snv/phased_merge_output.vcf.gz`.
+
+Its networks are DeepVariant's own, which lrpipe does not carry and `lrpipe setup` does not fetch.
+DeepVariant's container image (`google/deepvariant:1.10.0`) has them in `/opt/models/pacbio` and
+`/opt/smallmodels/pacbio`. Copy both, keep their places beside each other, and name the first in the
+site configuration:
+
+```toml
+[snv]
+deepvariant_model = "/models/deepvariant-1.10.0/models/pacbio"
+# where it is looked for if not given:
+# deepvariant_small_model = "/models/deepvariant-1.10.0/smallmodels/pacbio/model.keras"
+```
+
+or give that directory with `--model DIR`. Models of another DeepVariant version or for other reads
+are refused before the run starts, as are `--platform ont`, `--bacterial`, and reads whose header
+says that they are not HiFi (unless `--model-mismatch warn`). The manifest's `snv_model` names the
+directory, and its `resources` the files (`deepvariant_model.keras` and so on).
+
+As with Clair3, chr1-22, X and Y are called, or what `--regions` names, with chrX and chrY haploid
+outside the pseudo-autosomal regions in XY samples. DeepVariant by itself calls the mitochondrial
+contig too, and every contig as diploid unless told otherwise.
+
+In centromeres DeepVariant calls many more homozygous variants than Clair3 and fewer heterozygous
+ones, so lrpipe-cnv, which looks for runs of homozygous calls, reports loss of heterozygosity there:
+on HG002 HiFi 21 regions where it reports 9 with Clair3's calls, the 12 new ones all at centromeric
+satellites. The CNVs were the same with either.
 
 ## Output
 
@@ -824,6 +862,7 @@ models = "/opt/clair3/bin/models"          # Clair3's models by their standard n
                                            # takes the one for its reads' header
 # hifi_model = "/models/hifi_revio"        # optional: a model for every HiFi run instead
 # ont_model = "/models/r1041_e82_400bps_sup_v500"   # and for every ONT run
+# deepvariant_model = "/models/deepvariant-1.10.0/models/pacbio"   # for --snv-caller deepvariant
 device = "cuda:0"                          # or "cpu" (default), or "metal" (an Apple GPU;
                                            # a build with `--features metal`)
 nvrtc = "/opt/cuda/lib64/libnvrtc.so.12"   # optional: for GPU calling, if not on the library path
@@ -848,7 +887,8 @@ estimate = "count"                         # CpG tables: or "model" (experimenta
 
 `[snv]` needs `models`, or `ont_model` or `hifi_model` for the platforms the site runs (or each
 run's `--model`); with both, `ont_model` and `hifi_model` take precedence, checked against each
-run's header ([Clair3's model](#clair3s-model)).
+run's header ([Clair3's model](#clair3s-model)). A run with `--snv-caller deepvariant` needs only
+`deepvariant_model`, or its `--model`.
 
 Only the files the chosen `--analyses` read need to exist: a run of `--analyses snv` does not
 need the repeat catalogue, an ONT run does not need the HiFi model, and a run from aligned reads

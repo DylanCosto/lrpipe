@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::Error;
+use crate::zip::Zip;
 
 /// Element data of one checkpoint tensor, in its storage's element type.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,135 +38,28 @@ pub struct CheckpointTensor {
 pub fn read_state_dict(path: &Path) -> Result<Vec<(String, CheckpointTensor)>, Error> {
     let bad = |what: String| Error::Checkpoint { path: path.to_owned(), what };
     let data = std::fs::read(path).map_err(|e| bad(e.to_string()))?;
-    let zip = StoredZip::parse(&data).map_err(&bad)?;
+    let zip = Zip::parse(&data).map_err(bad)?;
     let pkl_name = zip
-        .entries
-        .keys()
+        .names()
         .filter(|n| n.ends_with("/data.pkl") || *n == "data.pkl")
         .min()
         .ok_or_else(|| bad("no data.pkl".into()))?;
     let prefix = pkl_name.strip_suffix("data.pkl").expect("matched above");
-    let read = |name: &str| zip.get(&data, name).map_err(|what| bad(format!("{name}: {what}")));
+    let read = |name: &str| zip.get(name).map_err(|what| bad(format!("{name}: {what}")));
     if let Ok(order) = read(&format!("{prefix}byteorder"))
-        && order != b"little"
+        && *order != *b"little"
     {
-        return Err(bad(format!("unsupported byte order {:?}", String::from_utf8_lossy(order))));
+        return Err(bad(format!("unsupported byte order {:?}", String::from_utf8_lossy(&order))));
     }
-    let entries = Unpickler::new(read(pkl_name)?).run().map_err(&bad)?;
+    let entries = Unpickler::new(&read(pkl_name)?).run().map_err(bad)?;
     entries
         .into_iter()
         .map(|(name, spec)| {
             let bytes = read(&format!("{prefix}data/{}", spec.storage.key))?;
-            let tensor = spec.materialize(bytes).map_err(|what| bad(format!("{name}: {what}")))?;
+            let tensor = spec.materialize(&bytes).map_err(|what| bad(format!("{name}: {what}")))?;
             Ok((name, tensor))
         })
         .collect()
-}
-
-/// The entries of a zip archive whose members are all stored uncompressed, as `torch.save`
-/// writes them (PyTorch's writer never compresses).
-struct StoredZip {
-    /// Member name to the offset of its local file header and its size.
-    entries: HashMap<String, (usize, usize)>,
-}
-
-fn le_u16(b: &[u8], at: usize) -> Result<usize, String> {
-    b.get(at..at + 2).map(|s| usize::from(u16::from_le_bytes([s[0], s[1]]))).ok_or_else(|| "truncated zip".into())
-}
-
-fn le_u32(b: &[u8], at: usize) -> Result<u64, String> {
-    b.get(at..at + 4)
-        .map(|s| u64::from(u32::from_le_bytes(s.try_into().expect("4 bytes"))))
-        .ok_or_else(|| "truncated zip".into())
-}
-
-fn le_u64(b: &[u8], at: usize) -> Result<u64, String> {
-    b.get(at..at + 8).map(|s| u64::from_le_bytes(s.try_into().expect("8 bytes"))).ok_or_else(|| "truncated zip".into())
-}
-
-fn to_usize(v: u64) -> Result<usize, String> {
-    usize::try_from(v).map_err(|e| e.to_string())
-}
-
-impl StoredZip {
-    const EOCD: &[u8] = b"PK\x05\x06";
-    const ZIP64_LOCATOR: &[u8] = b"PK\x06\x07";
-    const ZIP64_EOCD: &[u8] = b"PK\x06\x06";
-    const CENTRAL: &[u8] = b"PK\x01\x02";
-    const LOCAL: &[u8] = b"PK\x03\x04";
-
-    fn parse(data: &[u8]) -> Result<Self, String> {
-        // The end-of-central-directory record is the last 22 bytes plus an optional comment. A
-        // file shorter than that (an empty or cut-off download) is no zip, not a panic.
-        if data.len() < 22 {
-            return Err(format!("not a zip archive ({} bytes; is the model file complete?)", data.len()));
-        }
-        let eocd = (0..=data.len() - 22)
-            .rev()
-            .take(22 + usize::from(u16::MAX))
-            .find(|&i| {
-                data.get(i..i + 4) == Some(Self::EOCD)
-                    && i + 22 + le_u16(data, i + 20).unwrap_or(usize::MAX) == data.len()
-            })
-            .ok_or("not a zip archive (is the model file complete?)")?;
-        let mut count = le_u16(data, eocd + 10)? as u64;
-        let mut cd_offset = le_u32(data, eocd + 16)?;
-        if let Some(loc) = eocd.checked_sub(20).filter(|&l| data.get(l..l + 4) == Some(Self::ZIP64_LOCATOR)) {
-            let rec = to_usize(le_u64(data, loc + 8)?)?;
-            if data.get(rec..rec + 4) != Some(Self::ZIP64_EOCD) {
-                return Err("bad zip64 end record".into());
-            }
-            count = le_u64(data, rec + 32)?;
-            cd_offset = le_u64(data, rec + 48)?;
-        }
-
-        let mut entries = HashMap::new();
-        let mut p = to_usize(cd_offset)?;
-        for _ in 0..count {
-            if data.get(p..p + 4) != Some(Self::CENTRAL) {
-                return Err(format!("bad central directory entry at byte {p}"));
-            }
-            let method = le_u16(data, p + 10)?;
-            let mut size = le_u32(data, p + 20)?;
-            let (name_len, extra_len, comment_len) =
-                (le_u16(data, p + 28)?, le_u16(data, p + 30)?, le_u16(data, p + 32)?);
-            let mut offset = le_u32(data, p + 42)?;
-            let name = data.get(p + 46..p + 46 + name_len).ok_or("truncated zip")?;
-            let name = String::from_utf8(name.to_vec()).map_err(|e| e.to_string())?;
-            // A zip64 extra field (id 1) holds, in order, whichever of the uncompressed size,
-            // compressed size and header offset overflowed 32 bits.
-            let extra = data.get(p + 46 + name_len..p + 46 + name_len + extra_len).ok_or("truncated zip")?;
-            let mut e = 0;
-            while e + 4 <= extra.len() {
-                let (id, len) = (le_u16(extra, e)?, le_u16(extra, e + 2)?);
-                if id == 1 {
-                    let mut f = e + 4;
-                    for field in [&mut size, &mut 0u64, &mut offset] {
-                        if *field == u64::from(u32::MAX) && f + 8 <= e + 4 + len {
-                            *field = le_u64(extra, f)?;
-                            f += 8;
-                        }
-                    }
-                }
-                e += 4 + len;
-            }
-            if method != 0 {
-                return Err(format!("{name} is compressed (method {method})"));
-            }
-            entries.insert(name, (to_usize(offset)?, to_usize(size)?));
-            p += 46 + name_len + extra_len + comment_len;
-        }
-        Ok(Self { entries })
-    }
-
-    fn get<'d>(&self, data: &'d [u8], name: &str) -> Result<&'d [u8], String> {
-        let &(header, size) = self.entries.get(name).ok_or("missing from the archive")?;
-        if data.get(header..header + 4) != Some(Self::LOCAL) {
-            return Err("bad local file header".into());
-        }
-        let start = header + 30 + le_u16(data, header + 26)? + le_u16(data, header + 28)?;
-        data.get(start..start + size).ok_or_else(|| "truncated member".into())
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,7 +416,7 @@ mod tests {
         for len in [0usize, 1, 3, 4, 21, 22, 100] {
             let mut data = b"PK\x03\x04".repeat(len.div_ceil(4));
             data.truncate(len);
-            assert!(StoredZip::parse(&data).is_err(), "{len} bytes");
+            assert!(Zip::parse(&data).is_err(), "{len} bytes");
         }
         let dir = std::env::temp_dir().join(format!("snv-infer-empty-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

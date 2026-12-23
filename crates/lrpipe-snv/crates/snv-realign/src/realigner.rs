@@ -3,8 +3,9 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use snv_ssw::Aligner;
+
 use crate::cppsort::sort_by;
-use crate::ssw::Aligner;
 
 /// `kmer_size_`.
 const KMER: usize = 32;

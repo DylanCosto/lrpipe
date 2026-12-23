@@ -47,6 +47,7 @@ lrpipe-snv = { path = "crates/lrpipe-snv/crates/lrpipe-snv", default-features = 
 # allocates with.
 lrpipe-phase = { path = "crates/lrpipe-phase", default-features = false }
 snv-call = { path = "crates/lrpipe-snv/crates/snv-call" }
+snv-deepvariant = { path = "crates/lrpipe-snv/crates/snv-deepvariant" }
 snv-fullalign = { path = "crates/lrpipe-snv/crates/snv-fullalign" }
 snv-hts = { path = "crates/lrpipe-snv/crates/snv-hts" }
 snv-infer = { path = "crates/lrpipe-snv/crates/snv-infer", default-features = false }
@@ -56,6 +57,7 @@ snv-phase = { path = "crates/lrpipe-snv/crates/snv-phase" }
 snv-pileup = { path = "crates/lrpipe-snv/crates/snv-pileup" }
 snv-realign = { path = "crates/lrpipe-snv/crates/snv-realign" }
 snv-select = { path = "crates/lrpipe-snv/crates/snv-select" }
+snv-ssw = { path = "crates/lrpipe-snv/crates/snv-ssw" }
 # lrpipe-snv's: the networks (CUDA loaded at run time), its phasing and its intermediate files.
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12090"] }
 env_logger = "0.11.11"

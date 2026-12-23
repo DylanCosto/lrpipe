@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 snv-mpileup.workspace = true
 snv-pileup.workspace = true
+snv-ssw.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
 

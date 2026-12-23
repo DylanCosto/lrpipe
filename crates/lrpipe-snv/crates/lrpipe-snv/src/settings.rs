@@ -53,6 +53,16 @@ impl Platform {
     }
 }
 
+/// Whose method and networks call the variants (`--caller`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Caller {
+    /// Clair3 2.0.3.
+    Clair3,
+    /// DeepVariant 1.10.0, for PacBio HiFi reads (`--platform hifi`).
+    #[value(name = "deepvariant")]
+    DeepVariant,
+}
+
 /// How the threads that wait for the GPU wait (`--gpu-wait`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum GpuWait {
@@ -102,9 +112,19 @@ pub(crate) struct RunArgs {
     /// Indexed reference FASTA (`--ref_fn`).
     #[arg(long = "ref", short = 'f', visible_alias = "ref-fn")]
     pub(crate) reference: PathBuf,
-    /// Model directory holding `pileup.pt` and `full_alignment.pt` (`--model_path`).
+    /// Model directory holding `pileup.pt` and `full_alignment.pt` (`--model_path`); with
+    /// `--caller deepvariant`, DeepVariant's `models/pacbio`, which holds `model.example_info.json`
+    /// and the weights in `variables/`.
     #[arg(long, short = 'm')]
     pub(crate) model_path: PathBuf,
+    /// lrpipe-snv only: whose method and networks call the variants.
+    #[arg(long, value_enum, default_value = "clair3")]
+    pub(crate) caller: Caller,
+    /// With `--caller deepvariant`, the small model that settles the clear candidates (default:
+    /// `../../smallmodels/NAME/model.keras` from the model directory NAME, as DeepVariant's image
+    /// has them).
+    #[arg(long)]
+    pub(crate) small_model_path: Option<PathBuf>,
     /// Output directory (`--output`).
     #[arg(long, short = 'o')]
     pub(crate) output: PathBuf,
@@ -114,7 +134,8 @@ pub(crate) struct RunArgs {
     /// Sequencing platform (`--platform`).
     #[arg(long, short = 'p', value_enum, default_value = "ont")]
     pub(crate) platform: Platform,
-    /// Order ties in the native ONT and HiFi pileup and full-alignment stages.
+    /// Order ties in the native ONT and HiFi pileup and full-alignment stages. With `--caller
+    /// deepvariant` they always keep the file's order, as in DeepVariant.
     #[arg(long, value_enum, default_value = "canonical")]
     pub(crate) read_order: ReadOrder,
     /// How ambiguous (IUPAC) reference bases are written, unless `--keep-iupac-bases` keeps them.
@@ -187,7 +208,8 @@ pub(crate) struct RunArgs {
     /// Keep reference calls in the final output (`--print_ref_calls`).
     #[arg(long, num_args = 0..=1, default_value = "false", default_missing_value = "true", value_parser = str2bool)]
     pub(crate) print_ref_calls: bool,
-    /// Call every contig of the reference (`--include_all_ctgs`).
+    /// Call every contig of the reference (`--include_all_ctgs`); with `--caller deepvariant`, but
+    /// for the decoys, alternate loci and unplaced contigs of human references, as DeepVariant.
     #[arg(long, num_args = 0..=1, default_value = "false", default_missing_value = "true", value_parser = str2bool)]
     pub(crate) include_all_ctgs: bool,
     /// Phase the final calls with lrpipe-phase (`--use_whatshap_for_final_output_phasing`).

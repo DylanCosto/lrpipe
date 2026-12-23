@@ -1350,7 +1350,9 @@ dependencies = [
  "pasta",
  "pprof",
  "rayon",
+ "serde_json",
  "snv-call",
+ "snv-deepvariant",
  "snv-fullalign",
  "snv-infer",
  "snv-merge",
@@ -2351,6 +2353,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "snv-deepvariant"
+version = "0.3.1"
+dependencies = [
+ "lrpipe-reads",
+ "md-5",
+ "pasta",
+ "snv-infer",
+ "snv-ssw",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "snv-fullalign"
 version = "0.3.1"
 dependencies = [
@@ -2375,6 +2389,7 @@ name = "snv-infer"
 version = "0.3.1"
 dependencies = [
  "cudarc",
+ "flate2",
  "gemm",
  "libc",
  "ndarray",
@@ -2436,6 +2451,7 @@ dependencies = [
  "rayon",
  "snv-mpileup",
  "snv-pileup",
+ "snv-ssw",
  "thiserror 2.0.21",
 ]
 
@@ -2446,6 +2462,10 @@ dependencies = [
  "flate2",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "snv-ssw"
+version = "0.3.1"
 
 [[package]]
 name = "spin"

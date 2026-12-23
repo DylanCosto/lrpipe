@@ -4,12 +4,15 @@
 
 use std::path::Path;
 
-use super::{GpuFullAlignmentModel, GpuPileupModel};
-use crate::cpu::synthetic::{full_alignment_state, full_alignment_state_with, largest_difference, pileup_state};
-use crate::cpu::{CpuFullAlignmentModel, CpuPileupModel, Weights};
+use super::{Gpu, GpuFullAlignmentModel, GpuImageModel, GpuPileupModel, Networks};
+use crate::cpu::synthetic::{
+    first_rows, full_alignment_state, full_alignment_state_with, image_network, images, largest_difference,
+    pileup_state,
+};
+use crate::cpu::{CpuFullAlignmentModel, CpuImageModel, CpuPileupModel, Weights};
 use crate::{
     Error, FULL_ALIGNMENT_CHANNELS_WITH_DWELL_TIME, FULL_ALIGNMENT_DEPTH, FULL_ALIGNMENT_OUTPUTS,
-    FULL_ALIGNMENT_TENSOR_LEN, FullAlignmentModel, PILEUP_OUTPUTS, PILEUP_TENSOR_LEN, PileupModel,
+    FULL_ALIGNMENT_TENSOR_LEN, FullAlignmentModel, ImageBatch, PILEUP_OUTPUTS, PILEUP_TENSOR_LEN, PileupModel,
 };
 
 /// How far the GPU's float32 (TF32 operands where libtorch has them) may be from the CPU's.
@@ -88,10 +91,58 @@ fn dwell_time_inputs_match_the_cpu() {
     assert!(difference < FLOAT32, "largest difference {difference}");
 }
 
+#[test]
+fn image_model_matches_the_cpu() {
+    let Some(mut gpu) =
+        on_gpu(Gpu::new(0, Networks::DeepVariant).and_then(|gpu| GpuImageModel::on(image_network(), gpu)))
+    else {
+        return;
+    };
+    let rows = [30, 100, 5, 0, 99, 47, 18];
+    let whole = images(&rows);
+    let first = first_rows(&whole, &rows);
+    let first = ImageBatch::new(&rows, &first).expect("the images' first rows");
+    let found = gpu.predict(first).expect("gpu");
+    let expected = CpuImageModel::new(image_network()).predict(first);
+    let difference = largest_difference(found.as_flattened(), expected.as_flattened());
+    assert!(difference < FLOAT32, "largest difference {difference}");
+
+    // The same bits with their empty rows.
+    let whole = ImageBatch::new(&[100; 7], &whole).expect("whole images");
+    assert_eq!(gpu.predict(whole).expect("gpu"), found);
+    assert!(gpu.predict(ImageBatch::new(&[], &[]).expect("no images")).expect("gpu").is_empty());
+}
+
+#[test]
+fn images_have_the_same_answers_in_any_batch() {
+    let Some(mut gpu) =
+        on_gpu(Gpu::new(0, Networks::DeepVariant).and_then(|gpu| GpuImageModel::on(image_network(), gpu)))
+    else {
+        return;
+    };
+    // More images than go through the network together, with any number of rows.
+    let rows: Vec<u8> = (0..700).map(|i| (i * 37 % 101) as u8).collect();
+    let bytes = first_rows(&images(&rows), &rows);
+    let batch = |from: usize, to: usize| {
+        let len = |rows: &[u8]| rows.iter().map(|&rows| usize::from(rows)).sum::<usize>() * crate::inception::ROW_LEN;
+        let start = len(&rows[..from]);
+        ImageBatch::new(&rows[from..to], &bytes[start..start + len(&rows[from..to])]).expect("some of the images")
+    };
+    let expected = gpu.predict(batch(0, 700)).expect("gpu");
+    // Two batches under way, one of them of images from three places.
+    gpu.begin(&[batch(0, 1), batch(1, 9), batch(9, 500)]).expect("gpu");
+    gpu.begin(&[batch(500, 700)]).expect("gpu");
+    assert_eq!(gpu.under_way(), 2);
+    let found = [gpu.finish().expect("gpu"), gpu.finish().expect("gpu")].concat();
+    assert_eq!(found, expected);
+    assert!(gpu.finish().expect("gpu").is_empty(), "nothing is under way");
+}
+
 /// On older GPUs (here: the kernels compiled for Pascal 6.0 and Turing 7.5, which this GPU's
 /// driver runs too), the kernels round to TF32 in integer arithmetic. The compiler's code for
 /// each architecture moves the last bits (compiled for 8.0, with the hardware rounding, it does
-/// too), so the probabilities are held to 1e-4 of the native ones.
+/// too), so the probabilities are held to 1e-4 of the native ones, and those of the image network,
+/// which has many times as many layers, to 1e-3.
 #[test]
 fn older_gpus_give_the_same_probabilities() {
     const ARCHITECTURES: f32 = 1e-4;
@@ -104,6 +155,12 @@ fn older_gpus_give_the_same_probabilities() {
     let full_inputs: Vec<i8> = (0..3 * FULL_ALIGNMENT_TENSOR_LEN).map(|i| ((i * 37) % 201) as i8).collect();
     let want_pileup = native.predict(&pileup_inputs).expect("gpu");
     let want_full = native_full.predict(&full_inputs).expect("gpu");
+    let mut native_images =
+        GpuImageModel::on(image_network(), Gpu::new(0, Networks::DeepVariant).expect("the same GPU")).expect("gpu");
+    let rows = [20, 100, 64];
+    let whole = images(&rows);
+    let whole = ImageBatch::new(&[100; 3], &whole).expect("whole images");
+    let want_images = native_images.predict(whole).expect("gpu");
     for capability in [(6, 0), (7, 5)] {
         let mut older = GpuPileupModel::compiled_for(&pileup, 0, capability).expect("compiled for an older GPU");
         let difference = largest_difference(&older.predict(&pileup_inputs).expect("gpu"), &want_pileup);
@@ -112,6 +169,12 @@ fn older_gpus_give_the_same_probabilities() {
         let mut older = GpuFullAlignmentModel::compiled_for(&full, 0, capability).expect("compiled for an older GPU");
         let difference = largest_difference(&older.predict(&full_inputs).expect("gpu"), &want_full);
         assert!(difference < ARCHITECTURES, "full alignment on {capability:?}: largest difference {difference}");
+
+        let older = Gpu::compiled_for(0, Networks::DeepVariant, capability).expect("compiled for an older GPU");
+        let mut older = GpuImageModel::on(image_network(), older).expect("gpu");
+        let found = older.predict(whole).expect("gpu");
+        let difference = largest_difference(found.as_flattened(), want_images.as_flattened());
+        assert!(difference < 10.0 * ARCHITECTURES, "images on {capability:?}: largest difference {difference}");
     }
     let too_old = GpuPileupModel::compiled_for(&pileup, 0, (5, 2)).expect_err("Maxwell is not supported");
     assert!(too_old.to_string().contains("6.0"), "{too_old}");

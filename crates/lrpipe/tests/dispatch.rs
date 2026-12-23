@@ -93,7 +93,9 @@ fn every_subcommand_prints_its_version() {
             let out = lrpipe(&[command, &[flag]].concat());
             let text = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success(), "{command:?} {flag}: {}", String::from_utf8_lossy(&out.stderr));
-            assert!(text.trim_end().ends_with(env!("CARGO_PKG_VERSION")), "{command:?} {flag}: {text}");
+            // The build may have a label of its own after it.
+            let version = text.split_whitespace().last().and_then(|version| version.split('+').next());
+            assert_eq!(version, Some(env!("CARGO_PKG_VERSION")), "{command:?} {flag}: {text}");
         }
     }
 }

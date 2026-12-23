@@ -88,6 +88,12 @@ pub struct Snv {
     /// Clair3 model directory for Oxford Nanopore reads, used for every ONT run in place of one
     /// from `models`.
     pub ont_model: Option<PathBuf>,
+    /// DeepVariant 1.10.0's model directory for PacBio HiFi reads (`models/pacbio` of its image),
+    /// used by runs with `--snv-caller deepvariant`.
+    pub deepvariant_model: Option<PathBuf>,
+    /// The small model that goes with `deepvariant_model` (default: where DeepVariant's image has
+    /// it, `../../smallmodels/pacbio/model.keras` from that directory).
+    pub deepvariant_small_model: Option<PathBuf>,
     /// Where the networks run: `cpu`, `cuda:N` or `metal`.
     #[serde(default = "cpu")]
     pub device: String,
@@ -102,7 +108,15 @@ fn cpu() -> String {
 
 impl Default for Snv {
     fn default() -> Self {
-        Self { models: None, hifi_model: None, ont_model: None, device: cpu(), nvrtc: None }
+        Self {
+            models: None,
+            hifi_model: None,
+            ont_model: None,
+            deepvariant_model: None,
+            deepvariant_small_model: None,
+            device: cpu(),
+            nvrtc: None,
+        }
     }
 }
 
@@ -222,6 +236,8 @@ impl Site {
             &mut self.snv.models,
             &mut self.snv.hifi_model,
             &mut self.snv.ont_model,
+            &mut self.snv.deepvariant_model,
+            &mut self.snv.deepvariant_small_model,
             &mut self.snv.nvrtc,
             &mut self.sv.tandem_repeats,
             &mut self.cnv.blacklist,
@@ -250,6 +266,8 @@ mod tests {
             [snv]
             models = "models"
             hifi_model = "models/hifi"
+            deepvariant_model = "deepvariant/models/pacbio"
+            deepvariant_small_model = "deepvariant/small.keras"
             nvrtc = "cuda/libnvrtc.so.12"
             [repeats]
             catalog = "catalog.bed"
@@ -265,6 +283,8 @@ mod tests {
         assert_eq!(site.align.index.as_deref(), Some(Path::new("/site/ref/genome.raw")));
         assert_eq!(site.snv.models.as_deref(), Some(Path::new("/site/models")));
         assert_eq!(site.snv.hifi_model.as_deref(), Some(Path::new("/site/models/hifi")));
+        assert_eq!(site.snv.deepvariant_model.as_deref(), Some(Path::new("/site/deepvariant/models/pacbio")));
+        assert_eq!(site.snv.deepvariant_small_model.as_deref(), Some(Path::new("/site/deepvariant/small.keras")));
         assert_eq!(site.snv.device, "cpu");
         assert_eq!(site.snv.nvrtc.as_deref(), Some(Path::new("/site/cuda/libnvrtc.so.12")));
         assert_eq!(site.repeats.map(|r| r.catalog), Some(PathBuf::from("/site/catalog.bed")));

@@ -14,8 +14,12 @@
 //! way here (the products of TF32 values are exact in `float32`, so only the order of the sums
 //! differs), and the recurrent products and dense layers stay `float32`, as in libtorch. There is
 //! no faster arithmetic on the GPU: [`Precision::Mixed`](crate::Precision::Mixed) is the CPU's.
+//!
+//! DeepVariant's network for images ([`GpuImageModel`]) follows TensorFlow's arithmetic in the same
+//! way: the first convolution is `float32`, the others round their operands to TF32.
 
 mod full_alignment;
+mod inception;
 mod pileup;
 #[cfg(test)]
 mod tests;
@@ -30,8 +34,10 @@ use cudarc::nvrtc::{CompileOptions, Ptx};
 
 use crate::Error;
 use crate::cpu::{Conv, Dense};
+use crate::inception::{Layer, Outputs};
 
 pub use full_alignment::GpuFullAlignmentModel;
+pub use inception::GpuImageModel;
 pub use pileup::GpuPileupModel;
 
 const SOURCE: &str = include_str!("gpu/kernels.cu");
@@ -79,18 +85,35 @@ fn backend(err: impl std::fmt::Display) -> Error {
     Error::Backend { message: format!("CUDA: {err}") }
 }
 
-/// The kernels compiled for one compute capability, kept for the life of the process.
-fn compiled(capability: (i32, i32)) -> Result<String, Error> {
-    static PTX: OnceLock<((i32, i32), Result<String, String>)> = OnceLock::new();
+/// The networks that the kernels are compiled for. The products that they do not use are left empty:
+/// compiling them all takes three times as long as those of DeepVariant's network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Networks {
+    Clair3,
+    DeepVariant,
+}
+
+/// What the kernels are compiled for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Target {
+    networks: Networks,
+    /// The compute capability.
+    capability: (i32, i32),
+}
+
+/// The kernels compiled for one target, kept for the life of the process.
+fn compiled(target: Target) -> Result<String, Error> {
+    static PTX: OnceLock<(Target, Result<String, String>)> = OnceLock::new();
     let compile = || {
-        let options = CompileOptions {
-            options: vec![format!("--gpu-architecture=compute_{}{}", capability.0, capability.1)],
-            ..CompileOptions::default()
-        };
+        let mut options = vec![format!("--gpu-architecture=compute_{}{}", target.capability.0, target.capability.1)];
+        if target.networks == Networks::DeepVariant {
+            options.push("--define-macro=FOR_IMAGES".to_owned());
+        }
+        let options = CompileOptions { options, ..CompileOptions::default() };
         cudarc::nvrtc::compile_ptx_with_opts(SOURCE, options).map(|ptx| ptx.to_src()).map_err(|e| format!("{e:?}"))
     };
-    let (compiled_for, ptx) = PTX.get_or_init(|| (capability, compile()));
-    if *compiled_for == capability {
+    let (compiled_for, ptx) = PTX.get_or_init(|| (target, compile()));
+    if *compiled_for == target {
         ptx.clone().map_err(|e| Error::Backend { message: format!("compiling the GPU kernels: {e}") })
     } else {
         compile().map_err(|e| Error::Backend { message: format!("compiling the GPU kernels: {e}") })
@@ -172,15 +195,20 @@ struct Kernels {
     gemm_64x32: CudaFunction,
     conv_128x128: CudaFunction,
     conv_128x64: CudaFunction,
+    conv_image_128x64: CudaFunction,
     gemm_tf32_128x128: CudaFunction,
     gemm_tf32_128x64: CudaFunction,
     conv_tf32_128x128: CudaFunction,
     conv_tf32_128x64: CudaFunction,
+    conv_tf32_128x32: CudaFunction,
     splitk_reduce: CudaFunction,
     lstm_step: CudaFunction,
     int8_to_float: CudaFunction,
     int32_to_float: CudaFunction,
     pyramid_pool: CudaFunction,
+    pool_3x3: CudaFunction,
+    fill_rows: CudaFunction,
+    mean_positions: CudaFunction,
     softmax_rows: CudaFunction,
 }
 
@@ -244,23 +272,23 @@ pub(crate) struct Gpu {
 }
 
 impl Gpu {
-    /// Opens CUDA device `device` and compiles the kernels for it.
-    fn new(device: usize) -> Result<Self, Error> {
-        Self::open(device, None)
+    /// Opens CUDA device `device` and compiles the kernels of `networks` for it.
+    fn new(device: usize, networks: Networks) -> Result<Self, Error> {
+        Self::open(device, networks, None)
     }
 
     /// Opens CUDA device `device` and compiles the kernels for an older compute capability than
     /// its own, as on an older GPU (the driver runs code compiled for older ones).
     #[cfg(test)]
-    pub(crate) fn compiled_for(device: usize, capability: (i32, i32)) -> Result<Self, Error> {
-        Self::open(device, Some(capability))
+    fn compiled_for(device: usize, networks: Networks, capability: (i32, i32)) -> Result<Self, Error> {
+        Self::open(device, networks, Some(capability))
     }
 
-    /// Opens CUDA device `device`, with the kernels compiled for `target` (its own compute
-    /// capability when `None`).
-    fn open(device: usize, target: Option<(i32, i32)>) -> Result<Self, Error> {
-        let (ctx, capability) = usable_device(device, target)?;
-        let ptx = compiled(capability)?;
+    /// Opens CUDA device `device`, with the kernels compiled for `capability` (its own when
+    /// `None`).
+    fn open(device: usize, networks: Networks, capability: Option<(i32, i32)>) -> Result<Self, Error> {
+        let (ctx, capability) = usable_device(device, capability)?;
+        let ptx = compiled(Target { networks, capability })?;
         let module = ctx.load_module(Ptx::from_src(ptx)).map_err(backend)?;
         let f = |name: &str| module.load_function(name).map_err(backend);
         let kernels = Kernels {
@@ -269,15 +297,20 @@ impl Gpu {
             gemm_64x32: f("gemm_64x32")?,
             conv_128x128: f("conv_128x128")?,
             conv_128x64: f("conv_128x64")?,
+            conv_image_128x64: f("conv_image_128x64")?,
             gemm_tf32_128x128: f("gemm_tf32_128x128")?,
             gemm_tf32_128x64: f("gemm_tf32_128x64")?,
             conv_tf32_128x128: f("conv_tf32_128x128")?,
             conv_tf32_128x64: f("conv_tf32_128x64")?,
+            conv_tf32_128x32: f("conv_tf32_128x32")?,
             splitk_reduce: f("splitk_reduce")?,
             lstm_step: f("lstm_step")?,
             int8_to_float: f("int8_to_float")?,
             int32_to_float: f("int32_to_float")?,
             pyramid_pool: f("pyramid_pool")?,
+            pool_3x3: f("pool_3x3")?,
+            fill_rows: f("fill_rows")?,
+            mean_positions: f("mean_positions")?,
             softmax_rows: f("softmax_rows")?,
         };
         let sms = ctx
@@ -369,38 +402,59 @@ impl Gpu {
         Ok(())
     }
 
-    /// `conv` over `images` maps of `height x width` at `input`, into `out`, then `residual` and
-    /// ReLU. Returns the output size.
+    /// `conv` over `images` maps of `height x width` at `input`, into `out`, whose rows are `ldc`
+    /// apart, then `residual` and ReLU. Returns the output size.
     fn conv(
         &self,
         conv: &DeviceConv,
-        input: DevicePointer,
-        (images, height, width): (usize, usize, usize),
-        out: DevicePointer,
+        input: Maps,
+        maps: (usize, usize, usize),
+        out: (DevicePointer, usize),
         residual: DevicePointer,
     ) -> Result<(usize, usize), Error> {
-        let (oh, ow) = ((height - 1) / conv.stride + 1, (width - 1) / conv.stride + 1);
-        let (m, n) = (images * oh * ow, conv.outputs);
-        let (function, bn) = match (conv.rounding == Rounding::Tf32 && self.tensor_cores, n <= 64) {
-            (true, true) => (&self.kernels.conv_tf32_128x64, 64),
-            (true, false) => (&self.kernels.conv_tf32_128x128, 128),
-            (false, true) => (&self.kernels.conv_128x64, 64),
-            (false, false) => (&self.kernels.conv_128x128, 128),
-        };
+        self.conv_rows(conv, input, maps, usize::MAX, out, residual)
+    }
+
+    /// As [`conv`](Self::conv), but writes only the first `rows` rows of each output map, and
+    /// leaves the others as they are.
+    fn conv_rows(
+        &self,
+        conv: &DeviceConv,
+        input: Maps,
+        (images, height, width): (usize, usize, usize),
+        rows: usize,
+        (out, ldc): (DevicePointer, usize),
+        residual: DevicePointer,
+    ) -> Result<(usize, usize), Error> {
         let int = |v: usize| i32::try_from(v).map_err(|_| backend(format!("size {v}")));
-        let (h, w, c, oh_, ow_, stride) =
-            (int(height)?, int(width)?, int(conv.inputs)?, int(oh)?, int(ow)?, int(conv.stride)?);
-        let (m_, n_, act) = (int(m)?, int(n)?, Activation::Relu as i32);
+        let mut sliding = conv.sliding(height, width)?;
+        let (oh, ow) = (sliding.oh as usize, sliding.ow as usize);
+        let rows = rows.min(oh);
+        (sliding.oh, sliding.gap) = (int(rows)?, int((oh - rows) * ow)?);
+        let (m, n) = (images * rows * ow, conv.outputs);
+        let kernels = &self.kernels;
+        let (function, input, bn) = match (input, conv.rounding == Rounding::Tf32 && self.tensor_cores) {
+            (Maps::Floats(input), true) if n <= 32 => (&kernels.conv_tf32_128x32, input, 32),
+            (Maps::Floats(input), true) if n <= 64 => (&kernels.conv_tf32_128x64, input, 64),
+            (Maps::Floats(input), true) => (&kernels.conv_tf32_128x128, input, 128),
+            (Maps::Floats(input), false) if n <= 64 => (&kernels.conv_128x64, input, 64),
+            (Maps::Floats(input), false) => (&kernels.conv_128x128, input, 128),
+            (Maps::Images { at, height }, _) => {
+                sliding.h = int(height)?;
+                (&kernels.conv_image_128x64, at, 64)
+            }
+        };
+        let (ldc, m_, n_, act, round) = (int(ldc)?, int(m)?, int(n)?, Activation::Relu as i32, conv.rounding as i32);
         let b = conv.weight.ptr(&self.stream);
         let bias = conv.bias.ptr(&self.stream);
         let scale = conv.scale.ptr(&self.stream);
         let mut launch = self.stream.launch_builder(function);
-        launch.arg(&input).arg(&h).arg(&w).arg(&c).arg(&oh_).arg(&ow_).arg(&stride).arg(&b).arg(&out);
-        let round = conv.rounding as i32;
-        launch.arg(&scale).arg(&bias).arg(&residual).arg(&m_).arg(&n_).arg(&act).arg(&round);
+        launch.arg(&input).arg(&sliding).arg(&b).arg(&out).arg(&ldc).arg(&scale).arg(&bias).arg(&residual);
+        launch.arg(&m_).arg(&n_).arg(&act).arg(&round);
         let config = Self::config((n.div_ceil(bn), m.div_ceil(128), 1))?;
         // SAFETY: the arguments match `CONV_GEMM`'s parameters; `input` holds `images` maps of
-        // `height x width x inputs` and `out` (and `residual`) `m x n` values.
+        // `height x width x inputs`, `out` `m` rows of `n` values `ldc` apart, and `residual`, if
+        // any, the same.
         unsafe { launch.launch(config) }.map(|_| ()).map_err(backend)?;
         Ok((oh, ow))
     }
@@ -451,6 +505,37 @@ impl Gpu {
     }
 }
 
+/// Maps that a convolution reads: values, or the bytes of DeepVariant's images.
+#[derive(Debug, Clone, Copy)]
+enum Maps {
+    Floats(DevicePointer),
+    /// Images that have only their first `height` rows in memory.
+    Images {
+        at: DevicePointer,
+        height: usize,
+    },
+}
+
+/// How a convolution slides over its maps, as the kernels take it (`Sliding`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct Sliding {
+    h: i32,
+    w: i32,
+    c: i32,
+    kh: i32,
+    kw: i32,
+    ph: i32,
+    pw: i32,
+    oh: i32,
+    ow: i32,
+    stride: i32,
+    gap: i32,
+}
+
+// SAFETY: eleven integers, laid out as the kernels' struct of the same fields.
+unsafe impl DeviceRepr for Sliding {}
+
 /// A device buffer that grows to the largest size asked for.
 #[derive(Debug, Default)]
 struct Buffer<T> {
@@ -461,6 +546,8 @@ impl<T: DeviceRepr + ValidAsZeroBits> Buffer<T> {
     /// The buffer with room for at least `len` values.
     fn ensure(&mut self, stream: &Arc<CudaStream>, len: usize) -> Result<&mut CudaSlice<T>, Error> {
         if self.slice.as_ref().is_none_or(|s| s.len() < len) {
+            // Kernels that were queued may still use the old one.
+            stream.synchronize().map_err(backend)?;
             self.slice = None;
             self.slice = Some(stream.alloc_zeros(len.max(1)).map_err(backend)?);
         }
@@ -512,22 +599,43 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> Staging<T> {
     /// Queues a copy of `values` to `dst` on the stream; the stream must be synchronized before
     /// the next call.
     fn upload(&mut self, stream: &Arc<CudaStream>, values: &[T], dst: DevicePointer) -> Result<(), Error> {
-        let pinned = self.ensure(stream, values.len())?.as_mut_slice().map_err(backend)?;
-        let pinned = &mut pinned[..values.len()];
-        pinned.copy_from_slice(values);
+        self.upload_with(stream, values.len(), dst, |to| to.copy_from_slice(values))
+    }
+
+    /// [`upload`](Self::upload) of the `len` values that `write` writes, every one of them.
+    fn upload_with(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        len: usize,
+        dst: DevicePointer,
+        write: impl FnOnce(&mut [T]),
+    ) -> Result<(), Error> {
+        let pinned = &mut self.ensure(stream, len)?.as_mut_slice().map_err(backend)?[..len];
+        write(pinned);
         // SAFETY: `pinned` is page-locked and stays untouched until the stream is synchronized;
-        // the caller's `dst` holds `values.len()` values.
+        // the caller's `dst` holds `len` values.
         unsafe { cudarc::driver::result::memcpy_htod_async(dst, pinned, stream.cu_stream()) }.map_err(backend)
     }
 
     /// Copies `len` values from `src` once the stream has run up to here.
     fn download(&mut self, stream: &Arc<CudaStream>, src: DevicePointer, len: usize) -> Result<Vec<T>, Error> {
-        let pinned = &mut self.ensure(stream, len)?.as_mut_slice().map_err(backend)?[..len];
-        // SAFETY: `pinned` is page-locked and read only after the stream is synchronized below;
-        // the caller's `src` holds `len` values.
-        unsafe { cudarc::driver::result::memcpy_dtoh_async(pinned, src, stream.cu_stream()) }.map_err(backend)?;
+        self.queue(stream, src, len)?;
         stream.synchronize().map_err(backend)?;
-        Ok(pinned.to_vec())
+        Ok(self.read(len)?.to_vec())
+    }
+
+    /// Queues a copy of `len` values from `src` on the stream.
+    fn queue(&mut self, stream: &Arc<CudaStream>, src: DevicePointer, len: usize) -> Result<(), Error> {
+        let pinned = &mut self.ensure(stream, len)?.as_mut_slice().map_err(backend)?[..len];
+        // SAFETY: `pinned` is page-locked and [`read`](Self::read) only after the stream has come
+        // this far; the caller's `src` holds `len` values.
+        unsafe { cudarc::driver::result::memcpy_dtoh_async(pinned, src, stream.cu_stream()) }.map_err(backend)
+    }
+
+    /// The `len` values that were [`queue`](Self::queue)d last, which the stream must have copied.
+    fn read(&mut self, len: usize) -> Result<&[T], Error> {
+        let pinned = self.pinned.as_mut().ok_or_else(|| backend("nothing was copied"))?;
+        Ok(&pinned.as_mut_slice().map_err(backend)?[..len])
     }
 }
 
@@ -578,19 +686,28 @@ impl DeviceDense {
     }
 }
 
-/// A 3x3 convolution and its batch norm on the device: weight `[9 * inputs][outputs]`.
+/// A convolution and its batch norm on the device: weight `[rows * columns * inputs][outputs]`.
 #[derive(Debug)]
 struct DeviceConv {
     weight: CudaSlice<f32>,
     bias: CudaSlice<f32>,
     inputs: usize,
     outputs: usize,
+    /// Rows and columns of the kernel, and of the zeros on each side of a map.
+    kernel: [usize; 2],
+    padding: [usize; 2],
     stride: usize,
     /// How the float32 product rounds.
     rounding: Rounding,
     /// The batch norm's scale, applied after the product: `weight` holds the convolution's own
-    /// weights, as libtorch multiplies them.
+    /// weights, as libtorch and TensorFlow multiply them.
     scale: CudaSlice<f32>,
+}
+
+impl Outputs for DeviceConv {
+    fn outputs(&self) -> usize {
+        self.outputs
+    }
 }
 
 impl DeviceConv {
@@ -609,8 +726,43 @@ impl DeviceConv {
             bias: gpu.upload(&conv.bias)?,
             inputs: conv.in_channels,
             outputs: conv.out_channels,
+            kernel: [3, 3],
+            padding: [1, 1],
             stride: conv.stride,
             rounding: Rounding::Tf32,
+        })
+    }
+
+    fn from_layer(gpu: &Gpu, layer: &Layer, rounding: Rounding) -> Result<Self, Error> {
+        Ok(Self {
+            scale: gpu.upload(&layer.scale)?,
+            weight: gpu.upload(&layer.weight)?,
+            bias: gpu.upload(&layer.bias)?,
+            inputs: layer.inputs,
+            outputs: layer.outputs,
+            kernel: layer.kernel,
+            padding: layer.padding,
+            stride: layer.stride,
+            rounding,
+        })
+    }
+
+    /// How it slides over maps of `height x width`.
+    fn sliding(&self, height: usize, width: usize) -> Result<Sliding, Error> {
+        let size = |len: usize, i: usize| (len + 2 * self.padding[i] - self.kernel[i]) / self.stride + 1;
+        let int = |v: usize| i32::try_from(v).map_err(|_| backend(format!("size {v}")));
+        Ok(Sliding {
+            h: int(height)?,
+            w: int(width)?,
+            c: int(self.inputs)?,
+            kh: int(self.kernel[0])?,
+            kw: int(self.kernel[1])?,
+            ph: int(self.padding[0])?,
+            pw: int(self.padding[1])?,
+            oh: int(size(height, 0))?,
+            ow: int(size(width, 1))?,
+            stride: int(self.stride)?,
+            gap: 0,
         })
     }
 }

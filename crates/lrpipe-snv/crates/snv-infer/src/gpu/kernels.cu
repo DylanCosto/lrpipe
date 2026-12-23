@@ -35,30 +35,44 @@ __device__ __forceinline__ float activate(float x, int act) {
     return x;
 }
 
+// A convolution over [image][h][w][c] maps: kh x kw taps, with ph rows of zeros above and below a
+// map and pw columns of them left and right, at oh x ow positions `stride` apart. Each output map
+// has `gap` positions more in memory, after those, which are left as they are.
+struct Sliding {
+    int h, w, c, kh, kw, ph, pw, oh, ow, stride, gap;
+};
+
 // Where the left operand of a product comes from.
 struct Lhs {
-    const float* a;
+    const void* a;
     // Dense: element (row, k) is a[row * lda + k].
     int lda;
-    // Convolution (implicit im2col over a [image][h][w][c] input): row is (image, oy, ox) and
-    // k is (ky, kx, c) of a 3x3 kernel with padding 1.
-    int h, w, c, oh, ow, stride;
+    // Convolution (implicit im2col): row is (image, oy, ox) and k is (ky, kx, c).
+    Sliding s;
+
+    // The row of the output that a convolution's row goes to.
+    __device__ __forceinline__ int place(int row) const { return s.gap ? row + row / (s.oh * s.ow) * s.gap : row; }
 };
+
+// An element of the left operand: a value, or a byte of an image as DeepVariant scales it.
+__device__ __forceinline__ float element(float x) { return x; }
+__device__ __forceinline__ float element(unsigned char x) { return ((float)x - 128.0f) * (1.0f / 128.0f); }
 
 // One thread's share of loading a BM x 8 tile of the left operand: rows tid / 8 + 32 i at
 // k = k0 + tid % 8. What depends on the row alone is worked out once, before the k loop.
-template <int BM, bool CONV>
+template <int BM, bool CONV, typename T>
 struct LhsLoader {
     static constexpr int ROWS = BM * 8 / 256;
-    const float* base[ROWS];
-    // Convolution: input position of the kernel's top-left tap (may be -1).
+    // Convolution: where the kernel's top-left tap falls, which may be outside the map.
+    const T* base[ROWS];
     int y0[ROWS], x0[ROWS];
     bool valid[ROWS];
     int kk;
-    // Convolution: tap (ky * 3 + kx) and channel of k0 + kk.
-    int tap, ch;
+    // Convolution: tap and channel of k0 + kk.
+    int ky, kx, ch;
 
     __device__ __forceinline__ LhsLoader(const Lhs& l, int row0, int m) {
+        const Sliding& s = l.s;
         kk = threadIdx.x % 8;
 #pragma unroll
         for (int i = 0; i < ROWS; i++) {
@@ -66,42 +80,46 @@ struct LhsLoader {
             valid[i] = row < m;
             if (!valid[i]) row = 0;
             if (CONV) {
-                int image = row / (l.oh * l.ow), pos = row - image * (l.oh * l.ow);
-                int oy = pos / l.ow, ox = pos - oy * l.ow;
-                base[i] = l.a + (size_t)image * l.h * l.w * l.c;
-                y0[i] = oy * l.stride - 1;
-                x0[i] = ox * l.stride - 1;
+                int image = row / (s.oh * s.ow), pos = row - image * (s.oh * s.ow);
+                int oy = pos / s.ow, ox = pos - oy * s.ow;
+                y0[i] = oy * s.stride - s.ph;
+                x0[i] = ox * s.stride - s.pw;
+                base[i] = (const T*)l.a + (((long long)image * s.h + y0[i]) * s.w + x0[i]) * s.c;
             } else {
-                base[i] = l.a + (size_t)row * l.lda;
+                base[i] = (const T*)l.a + (size_t)row * l.lda;
                 y0[i] = x0[i] = 0;
             }
         }
-        tap = CONV ? kk / l.c : 0;
-        ch = CONV ? kk - tap * l.c : 0;
+        ky = kx = 0;
+        ch = kk;
+        if (CONV) settle(s);
+    }
+
+    // Moves on to the tap that the channel falls in.
+    __device__ __forceinline__ void settle(const Sliding& s) {
+        while (ch >= s.c) {
+            ch -= s.c;
+            if (++kx == s.kw) {
+                kx = 0;
+                ky++;
+            }
+        }
     }
 
     // The values at k = k0 + kk of this thread's rows, then moves on by 8.
     __device__ __forceinline__ void fetch(float (&v)[ROWS], const Lhs& l, int k0, int kdim) {
+        const Sliding& s = l.s;
         const int k = k0 + kk;
-        const int ky = tap / 3, kx = tap - 3 * (tap / 3);
+        const int offset = CONV ? (ky * s.w + kx) * s.c + ch : k;
 #pragma unroll
         for (int i = 0; i < ROWS; i++) {
-            v[i] = 0.0f;
-            if (valid[i] && k < kdim) {
-                if (CONV) {
-                    int iy = y0[i] + ky, ix = x0[i] + kx;
-                    if (iy >= 0 && ix >= 0 && iy < l.h && ix < l.w) v[i] = base[i][((size_t)iy * l.w + ix) * l.c + ch];
-                } else {
-                    v[i] = base[i][k];
-                }
-            }
+            bool inside = valid[i] && k < kdim;
+            if (CONV) inside = inside && (unsigned)(y0[i] + ky) < (unsigned)s.h && (unsigned)(x0[i] + kx) < (unsigned)s.w;
+            v[i] = inside ? element(base[i][offset]) : 0.0f;
         }
         if (CONV) {
             ch += 8;
-            while (ch >= l.c) {
-                ch -= l.c;
-                tap++;
-            }
+            settle(s);
         }
     }
 };
@@ -125,17 +143,18 @@ __device__ __forceinline__ void store_sum(float* out, float acc, int row, int co
     else out[(size_t)row * ldc + col] = epilogue(acc, row, col, ldc, scale, bias, residual, act);
 }
 
-// act(acc * scale + bias (+ residual)); `scale`, a batch norm's, may be null.
+// act(acc * scale + bias (+ residual)); `scale`, a batch norm's, may be null. The sum with it is
+// rounded once, whatever the compiler makes of the code around it.
 __device__ __forceinline__ float epilogue(float acc, int row, int col, int ldc, const float* scale, const float* bias,
                                           const float* residual, int act) {
-    float v = (scale ? acc * scale[col] : acc) + bias[col];
+    float v = scale ? fmaf(acc, scale[col], bias[col]) : acc + bias[col];
     if (residual) v += residual[(size_t)row * ldc + col];
     return activate(v, act);
 }
 
 // out[m x n] = act(lhs[m x k] * b[k x n] + bias (+ residual)), b dense with row length n.
 // Block tile BM x BN, 16 x 16 threads, each owning rows ty + 16 i and columns tx + 16 j.
-template <int BM, int BN, bool CONV>
+template <int BM, int BN, bool CONV, typename T = float>
 __device__ __forceinline__ void gemm(const Lhs& lhs, const float* __restrict__ b, float* __restrict__ out,
                                      int ldc, const float* __restrict__ scale, const float* __restrict__ bias, const float* __restrict__ residual,
                                      int m, int n, int k, int act, int round) {
@@ -149,15 +168,15 @@ __device__ __forceinline__ void gemm(const Lhs& lhs, const float* __restrict__ b
     for (int i = 0; i < TM; i++)
 #pragma unroll
         for (int j = 0; j < TN; j++) acc[i][j] = 0.0f;
-    LhsLoader<BM, CONV> loader(lhs, row0, m);
+    LhsLoader<BM, CONV, T> loader(lhs, row0, m);
     int kbegin, kend;
     split_range(k, BK, &kbegin, &kend);
     for (int k0 = kbegin; k0 < kend; k0 += BK) {
         {
-            float v[LhsLoader<BM, CONV>::ROWS];
+            float v[LhsLoader<BM, CONV, T>::ROWS];
             loader.fetch(v, lhs, k0, kend);
 #pragma unroll
-            for (int i = 0; i < LhsLoader<BM, CONV>::ROWS; i++) as[tid % 8][tid / 8 + 32 * i] = round ? tf32(v[i]) : v[i];
+            for (int i = 0; i < LhsLoader<BM, CONV, T>::ROWS; i++) as[tid % 8][tid / 8 + 32 * i] = round ? tf32(v[i]) : v[i];
         }
 #pragma unroll
         for (int e = tid; e < BK * BN; e += 256) {
@@ -196,7 +215,7 @@ __device__ __forceinline__ void gemm(const Lhs& lhs, const float* __restrict__ b
 // As gemm for BM = 128, faster: each thread owns rows 4 ty..4 ty+3 and 64 + the same, and
 // columns 4 tx..4 tx+3 (and 64 + those when BN = 128), read from shared memory as float4; the
 // next tile is fetched into registers while this one is multiplied (two shared buffers).
-template <int BN, bool CONV>
+template <int BN, bool CONV, typename T = float>
 __device__ __forceinline__ void gemm128(const Lhs& lhs, const float* __restrict__ b, float* __restrict__ out,
                                         int ldc, const float* __restrict__ scale, const float* __restrict__ bias, const float* __restrict__ residual,
                                         int m, int n, int k, int act, int round) {
@@ -210,8 +229,8 @@ __device__ __forceinline__ void gemm128(const Lhs& lhs, const float* __restrict_
     for (int i = 0; i < 8; i++)
 #pragma unroll
         for (int j = 0; j < 4 * CN; j++) acc[i][j] = 0.0f;
-    LhsLoader<BM, CONV> loader(lhs, row0, m);
-    float av[LhsLoader<BM, CONV>::ROWS], bv[BLOADS];
+    LhsLoader<BM, CONV, T> loader(lhs, row0, m);
+    float av[LhsLoader<BM, CONV, T>::ROWS], bv[BLOADS];
     int kbegin, kend;
     split_range(k, BK, &kbegin, &kend);
     auto fetch = [&](int k0) {
@@ -224,7 +243,7 @@ __device__ __forceinline__ void gemm128(const Lhs& lhs, const float* __restrict_
     };
     auto store = [&](int buffer) {
 #pragma unroll
-        for (int i = 0; i < LhsLoader<BM, CONV>::ROWS; i++) as[buffer][tid % 8][tid / 8 + 32 * i] = round ? tf32(av[i]) : av[i];
+        for (int i = 0; i < LhsLoader<BM, CONV, T>::ROWS; i++) as[buffer][tid % 8][tid / 8 + 32 * i] = round ? tf32(av[i]) : av[i];
 #pragma unroll
         for (int j = 0; j < BLOADS; j++) {
             int e = tid + 256 * j;
@@ -260,6 +279,7 @@ __device__ __forceinline__ void gemm128(const Lhs& lhs, const float* __restrict_
     for (int i = 0; i < 8; i++) {
         int row = row0 + (i < 4 ? 4 * ty + i : 64 + 4 * ty + i - 4);
         if (row >= m) continue;
+        if (CONV) row = lhs.place(row);
 #pragma unroll
         for (int j = 0; j < 4 * CN; j++) {
             int col = col0 + 64 * (j / 4) + 4 * tx + j % 4;
@@ -272,24 +292,48 @@ __device__ __forceinline__ void gemm128(const Lhs& lhs, const float* __restrict_
     extern "C" __global__ void __launch_bounds__(256)                                                     \
         NAME(const float* a, int lda, const float* b, float* out, int ldc, const float* bias,             \
              const float* residual, int m, int n, int k, int act, int round) {                            \
-        Lhs lhs = {a, lda, 0, 0, 0, 0, 0, 0};                                                             \
+        Lhs lhs = {a, lda, {}};                                                             \
         CALL(lhs, b, out, ldc, nullptr, bias, residual, m, n, k, act, round);                                      \
     }
 
-#define CONV_GEMM(NAME, BM, BN)                                                                          \
+// Maps of `T` in, each output channel's sum through the epilogue into `out`, rows ldc apart.
+#define CONV_GEMM(NAME, T, CALL)                                                                         \
     extern "C" __global__ void __launch_bounds__(256)                                                     \
-        NAME(const float* input, int h, int w, int c, int oh, int ow, int stride, const float* b,         \
-             float* out, const float* scale, const float* bias, const float* residual, int m, int n,      \
-             int act, int round) {                                                                        \
-        Lhs lhs = {input, 0, h, w, c, oh, ow, stride};                                                    \
-        gemm128<BN, true>(lhs, b, out, n, scale, bias, residual, m, n, 9 * c, act, round);                \
+        NAME(const T* input, Sliding s, const float* b, float* out, int ldc, const float* scale,          \
+             const float* bias, const float* residual, int m, int n, int act, int round) {                \
+        Lhs lhs = {input, 0, s};                                                                          \
+        CALL(lhs, b, out, ldc, scale, bias, residual, m, n, s.kh * s.kw * s.c, act, round);               \
     }
 
-DENSE_GEMM(gemm_128x128, (gemm128<128, false>))
-DENSE_GEMM(gemm_128x64, (gemm128<64, false>))
+// Compiling the products takes most of the time that opening a GPU for the first time takes. With
+// FOR_IMAGES those that DeepVariant's network does not use are left empty: Clair3's, and those of
+// the cores that its convolutions do not run on. The host never launches them then.
+template <typename... Arguments>
+__device__ void none(Arguments...) {
+    __trap();
+}
+#define COMPILED(...) (__VA_ARGS__)
+#define LEFT_EMPTY(...) (none)
+#if !defined(FOR_IMAGES)
+#define CLAIR3 COMPILED
+#define CUDA_CORES COMPILED
+#define TENSOR_CORES COMPILED
+#elif __CUDA_ARCH__ >= 800
+#define CLAIR3 LEFT_EMPTY
+#define CUDA_CORES LEFT_EMPTY
+#define TENSOR_CORES COMPILED
+#else
+#define CLAIR3 LEFT_EMPTY
+#define CUDA_CORES COMPILED
+#define TENSOR_CORES LEFT_EMPTY
+#endif
+
+DENSE_GEMM(gemm_128x128, CLAIR3(gemm128<128, false>))
+DENSE_GEMM(gemm_128x64, CLAIR3(gemm128<64, false>))
 DENSE_GEMM(gemm_64x32, (gemm<64, 32, false>))
-CONV_GEMM(conv_128x128, 128, 128)
-CONV_GEMM(conv_128x64, 128, 64)
+CONV_GEMM(conv_128x128, float, CUDA_CORES(gemm128<128, true>))
+CONV_GEMM(conv_128x64, float, CUDA_CORES(gemm128<64, true>))
+CONV_GEMM(conv_image_128x64, unsigned char, (gemm128<64, true, unsigned char>))
 
 // ---- TF32 tensor cores (Ampere, 8.0, and later): the products libtorch's cuDNN runs on them. ----
 
@@ -311,12 +355,13 @@ __device__ __forceinline__ void mma_tf32(float (&d)[4], const unsigned (&a)[4], 
 // 2 x 4, each owning 64 rows and BN / 4 columns. The next tile is fetched into registers while
 // this one is multiplied (two shared buffers), and the paddings keep the fragment reads free of
 // shared-memory bank conflicts.
-template <int BN, bool CONV>
+template <int BN, bool CONV, typename T = float>
 __device__ __forceinline__ void gemm_tf32(const Lhs& lhs, const float* __restrict__ b, float* __restrict__ out,
                                          int ldc, const float* __restrict__ scale, const float* __restrict__ bias,
-                                         const float* __restrict__ residual, int m, int n, int k, int act) {
+                                         const float* __restrict__ residual, int m, int n, int k, int act,
+                                         int /* TF32 always */) {
     constexpr int BM = 128, BK = 16, WN = BN / 4, MT = 4, NT = WN / 8;
-    constexpr int AROWS = LhsLoader<BM, CONV>::ROWS, BLOADS = BK * BN / 256;
+    constexpr int AROWS = LhsLoader<BM, CONV, T>::ROWS, BLOADS = BK * BN / 256;
     __shared__ __align__(16) float as[2][BM][BK + 4];
     __shared__ __align__(16) float bs[2][BK][BN + 8];
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
@@ -329,7 +374,7 @@ __device__ __forceinline__ void gemm_tf32(const Lhs& lhs, const float* __restric
         for (int j = 0; j < NT; j++)
 #pragma unroll
             for (int q = 0; q < 4; q++) acc[i][j][q] = 0.0f;
-    LhsLoader<BM, CONV> loader(lhs, row0, m);
+    LhsLoader<BM, CONV, T> loader(lhs, row0, m);
     float av[BK / 8][AROWS], bv[BLOADS];
     int kbegin, kend;
     split_range(k, BK, &kbegin, &kend);
@@ -389,39 +434,24 @@ __device__ __forceinline__ void gemm_tf32(const Lhs& lhs, const float* __restric
         }
     }
 #pragma unroll
-    for (int i = 0; i < MT; i++)
+    for (int i = 0; i < 2 * MT; i++) {
+        int row = row0 + wm * 64 + i * 8 + group;
+        if (row >= m) continue;
+        if (CONV) row = lhs.place(row);
 #pragma unroll
-        for (int j = 0; j < NT; j++)
-#pragma unroll
-            for (int q = 0; q < 4; q++) {
-                int row = row0 + wm * 64 + i * 16 + group + (q / 2) * 8;
-                int col = col0 + wn * WN + j * 8 + tig * 2 + q % 2;
-                if (row < m && col < n) store_sum(out, acc[i][j][q], row, col, m, ldc, scale, bias, residual, act);
-            }
+        for (int j = 0; j < 2 * NT; j++) {
+            int col = col0 + wn * WN + (j / 2) * 8 + tig * 2 + j % 2;
+            if (col >= n) continue;
+            store_sum(out, acc[i / 2][j / 2][2 * (i % 2) + j % 2], row, col, m, ldc, scale, bias, residual, act);
+        }
+    }
 }
 
-// The same parameters as DENSE_GEMM and CONV_GEMM (`round` is implied).
-#define DENSE_TF32(NAME, BN)                                                                             \
-    extern "C" __global__ void __launch_bounds__(256)                                                     \
-        NAME(const float* a, int lda, const float* b, float* out, int ldc, const float* bias,             \
-             const float* residual, int m, int n, int k, int act, int round) {                            \
-        Lhs lhs = {a, lda, 0, 0, 0, 0, 0, 0};                                                             \
-        gemm_tf32<BN, false>(lhs, b, out, ldc, nullptr, bias, residual, m, n, k, act);                    \
-    }
-
-#define CONV_TF32(NAME, BN)                                                                              \
-    extern "C" __global__ void __launch_bounds__(256)                                                     \
-        NAME(const float* input, int h, int w, int c, int oh, int ow, int stride, const float* b,         \
-             float* out, const float* scale, const float* bias, const float* residual, int m, int n,      \
-             int act, int round) {                                                                        \
-        Lhs lhs = {input, 0, h, w, c, oh, ow, stride};                                                    \
-        gemm_tf32<BN, true>(lhs, b, out, n, scale, bias, residual, m, n, 9 * c, act);                     \
-    }
-
-DENSE_TF32(gemm_tf32_128x128, 128)
-DENSE_TF32(gemm_tf32_128x64, 64)
-CONV_TF32(conv_tf32_128x128, 128)
-CONV_TF32(conv_tf32_128x64, 64)
+DENSE_GEMM(gemm_tf32_128x128, CLAIR3(gemm_tf32<128, false>))
+DENSE_GEMM(gemm_tf32_128x64, CLAIR3(gemm_tf32<64, false>))
+CONV_GEMM(conv_tf32_128x128, float, TENSOR_CORES(gemm_tf32<128, true>))
+CONV_GEMM(conv_tf32_128x64, float, TENSOR_CORES(gemm_tf32<64, true>))
+CONV_GEMM(conv_tf32_128x32, float, TENSOR_CORES(gemm_tf32<32, true>))
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
@@ -545,6 +575,58 @@ extern "C" __global__ void pyramid_pool(const float* in, float* out, int images,
         for (int y = y0; y < y1; y++)
             for (int x = x0; x < x1; x++) m = fmaxf(m, map[((size_t)y * w + x) * c + ch]);
         out[(size_t)image * features + f] = m;
+    }
+}
+
+// A 3x3 pool of [images][h][w][c] maps into the first c channels of `out`, rows ldc apart: with
+// `largest`, the largest values at every second position whose 3x3 are all inside; otherwise the
+// means at every position, of the 3x3 around it that are inside. Only the first `rows` rows of each
+// output map are written. A block's values follow one another, as neighbours share what they read.
+extern "C" __global__ void pool_3x3(const float* in, float* out, int images, int h, int w, int c, int ldc, int largest,
+                                    int rows) {
+    const int oh = largest ? (h - 1) / 2 : h, ow = largest ? (w - 1) / 2 : w;
+    const unsigned len = (unsigned)images * rows * ow * c, threads = gridDim.x * 256;
+    const unsigned share = (len + threads - 1) / threads;
+    for (unsigned i = 0; i < share; i++) {
+        const unsigned e = (blockIdx.x * share + i) * 256 + threadIdx.x;
+        if (e >= len) break;
+        const int row = e / c, ch = e % c;
+        const int image = row / (rows * ow), pos = row % (rows * ow);
+        const int y = pos / ow, x = pos % ow;
+        const float* map = in + (size_t)image * h * w * c + ch;
+        float v;
+        if (largest) {
+            v = NEG_INF;
+            for (int iy = 2 * y; iy < 2 * y + 3; iy++)
+                for (int ix = 2 * x; ix < 2 * x + 3; ix++) v = fmaxf(v, map[((size_t)iy * w + ix) * c]);
+        } else {
+            int y0 = max(y - 1, 0), y1 = min(y + 2, h), x0 = max(x - 1, 0), x1 = min(x + 2, w);
+            v = 0.0f;
+            for (int iy = y0; iy < y1; iy++)
+                for (int ix = x0; ix < x1; ix++) v += map[((size_t)iy * w + ix) * c];
+            v /= (float)((y1 - y0) * (x1 - x0));
+        }
+        out[(size_t)(image * oh * ow + pos) * ldc + ch] = v;
+    }
+}
+
+// Rows from..to of each of the [images][h][row] maps at `out`, from those of the one map at `empty`.
+extern "C" __global__ void fill_rows(const float* empty, float* out, int images, int h, int row, int from, int to) {
+    const unsigned len = (to - from) * row;
+    for (unsigned e = blockIdx.x * 256 + threadIdx.x; e < images * len; e += gridDim.x * 256) {
+        const unsigned image = e / len, at = from * row + e % len;
+        out[(size_t)image * h * row + at] = empty[at];
+    }
+}
+
+// The means of [images][positions][c] maps over their positions.
+extern "C" __global__ void mean_positions(const float* in, float* out, int images, int positions, int c) {
+    for (long long e = blockIdx.x * 256LL + threadIdx.x; e < (long long)images * c; e += (long long)gridDim.x * 256) {
+        int image = e / c, ch = e % c;
+        const float* map = in + (size_t)image * positions * c + ch;
+        float v = 0.0f;
+        for (int i = 0; i < positions; i++) v += map[(size_t)i * c];
+        out[e] = v / (float)positions;
     }
 }
 

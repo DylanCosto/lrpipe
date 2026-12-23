@@ -8,6 +8,7 @@ license = "BSD-3-Clause"
 publish = false
 
 [dependencies]
+flate2.workspace = true
 gemm.workspace = true
 cudarc = { workspace = true, optional = true }
 # dlopen, to load NVRTC from a path (gpu.rs).

@@ -1,14 +1,23 @@
-//! Port of the Striped Smith-Waterman library the original bundles (`preprocess/realign/ssw.c`
-//! and `ssw_cpp.cpp`), as `StripedSmithWaterman::Aligner` with its default scores uses it.
-//! The library is Mengyao Zhao's, copyright Boston College, under the MIT license: its notice is
-//! in `lrpipe-snv/LICENSE-SSW`.
+//! Port of the Striped Smith-Waterman library, as `StripedSmithWaterman::Aligner` runs it: the
+//! release Clair3 bundles (`preprocess/realign/ssw.c` and `ssw_cpp.cpp`, with its default scores)
+//! in [`Aligner::align`], and release 1.2.5, which DeepVariant builds with (and calls with the same
+//! scores), in [`Aligner::align_1_2_5`]. The library is Mengyao Zhao's, copyright Boston College,
+//! under the MIT license: its notice is in `lrpipe-snv/LICENSE-SSW`.
 //!
 //! The striped kernels are reproduced rather than replaced by a textbook dynamic programme:
 //! their lazy-F loop does not update `E` after correcting `H`, so scores and end positions
 //! depend on the SSE2 lane layout. Both the 8-bit kernel (tried first) and the 16-bit one (on
-//! overflow) are reproduced, with their saturating arithmetic: on x86-64 with the same SSE2
-//! instructions in the same order (`sse2`), on aarch64 with their NEON counterparts lane for lane
-//! (`neon`), elsewhere emulated lane by lane (`lanes`), which the tests check them against.
+//! overflow) are reproduced, with their saturating arithmetic: on x86-64 with a faster way to the
+//! lazy-F loop's values (`x86`), on aarch64 with the NEON counterparts of the SSE2 instructions
+//! lane for lane (`neon`), elsewhere emulated lane by lane (`lanes`), which the tests check them
+//! against. Most of release 1.2.5's alignments are found in less time where that is sure to give the
+//! same (`textbook`).
+
+#[cfg(target_arch = "x86_64")]
+mod textbook;
+mod trace;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
 /// `kBaseTranslation`: `A`/`a` 0, `C` 1, `G` 2, `T`/`U` 3, anything else 4.
 fn translate(base: u8) -> i8 {
@@ -55,6 +64,22 @@ pub struct Alignment {
     pub cigar: String,
 }
 
+/// What release 1.2.5 finds for a query. Its aligned part's operations are `M`, `I` and `D`; the
+/// bases before `query_begin` and after `query_end` are clipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAlignment {
+    /// `sw_score`.
+    pub score: u16,
+    /// `ref_begin`, 0-based.
+    pub ref_begin: u32,
+    /// `query_begin`, 0-based.
+    pub query_begin: u32,
+    /// `query_end`, 0-based: the last base aligned.
+    pub query_end: u32,
+    /// `cigar` without its clips, its `=` and `X` as one `M`.
+    pub ops: Vec<(u8, u32)>,
+}
+
 /// An `Aligner` with a reference set (`SetReferenceSequence`).
 #[derive(Debug, Clone)]
 pub struct Aligner {
@@ -87,6 +112,130 @@ impl Aligner {
         alignment.cigar = match_mismatch_cigar(&alignment, &raw.cigar, &self.reference, &query);
         Some(alignment)
     }
+
+    /// Release 1.2.5's `Aligner::Align(query, Filter(), &alignment)`, or `None` where it aligns
+    /// nothing or reports a failure: when the backward pass does not reach the score of the
+    /// forward one, or the traceback leaves the band.
+    pub fn align_1_2_5(&self, query: &[u8]) -> Option<LocalAlignment> {
+        self.align_each_1_2_5(&[query]).pop().flatten()
+    }
+
+    /// [`Self::align_1_2_5`] for each of `queries`, which takes less time than one by one.
+    pub fn align_each_1_2_5(&self, queries: &[&[u8]]) -> Vec<Option<LocalAlignment>> {
+        let mut alignments = vec![None; queries.len()];
+        if self.reference.is_empty() {
+            return alignments;
+        }
+        let some: Vec<usize> = (0..queries.len()).filter(|&i| !queries[i].is_empty()).collect();
+        let reads: Vec<Vec<i8>> =
+            some.iter().map(|&i| queries[i].iter().map(|&base| translate(base)).collect()).collect();
+        let (some, reads) = self.align_by_the_textbook(some, reads, &mut alignments);
+        for (&i, alignment) in some.iter().zip(self.align_by_the_library(&reads)) {
+            alignments[i] = alignment;
+        }
+        alignments
+    }
+
+    /// What release 1.2.5 finds for `reads`, by its own three passes.
+    fn align_by_the_library(&self, reads: &[Vec<i8>]) -> Vec<Option<LocalAlignment>> {
+        let align = |(read, ends): (&Vec<i8>, Ends)| {
+            if ends.score == 0 || ends.score > ends.backward_score {
+                return None;
+            }
+            self.between(&ends, read)
+        };
+        reads.iter().zip(Ends::find_each(reads, &self.reference, &self.matrix)).map(align).collect()
+    }
+
+    /// Finds for `reads` what the library does, in less time, and puts it into `alignments` at the
+    /// places in `some`. Returns those that only the library's passes can tell.
+    #[cfg(target_arch = "x86_64")]
+    fn align_by_the_textbook(
+        &self,
+        some: Vec<usize>,
+        reads: Vec<Vec<i8>>,
+        alignments: &mut [Option<LocalAlignment>],
+    ) -> (Vec<usize>, Vec<Vec<i8>>) {
+        let found = textbook::find_each(&reads, &self.reference);
+        let is_left = |((i, read), ends): &((usize, Vec<i8>), Option<Ends>)| {
+            let Some(ends) = ends else { return true };
+            if ends.score == 0 {
+                return false;
+            }
+            let Some(alignment) = self.between(ends, read) else { return true };
+            let is_seen = self.is_seen_by_the_library(&alignment, ends, read);
+            if is_seen {
+                alignments[*i] = Some(alignment);
+            }
+            !is_seen
+        };
+        some.into_iter().zip(reads).zip(found).filter(is_left).map(|(left, _)| left).unzip()
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn align_by_the_textbook(
+        &self,
+        some: Vec<usize>,
+        reads: Vec<Vec<i8>>,
+        _alignments: &mut [Option<LocalAlignment>],
+    ) -> (Vec<usize>, Vec<Vec<i8>>) {
+        (some, reads)
+    }
+
+    /// The alignment between `ends`, or `None` where release 1.2.5 reports a failure.
+    fn between(&self, ends: &Ends, read: &[i8]) -> Option<LocalAlignment> {
+        let mut ops = ends.trace(read, &self.reference, &self.matrix, Release::V1_2_5)?;
+        // A traceback that starts in a gap leaves an empty match behind it.
+        ops.retain(|&(_, len)| len > 0);
+        Some(LocalAlignment {
+            score: ends.score,
+            ref_begin: ends.ref_begin as u32,
+            query_begin: ends.read_begin as u32,
+            query_end: ends.read_end as u32,
+            ops,
+        })
+    }
+
+    /// Whether no pass of the library can overlook an alignment between `ends`, which score the most
+    /// there is: its operations do score that much, and have no insertion beside a deletion.
+    #[cfg(target_arch = "x86_64")]
+    fn is_seen_by_the_library(&self, alignment: &LocalAlignment, ends: &Ends, read: &[i8]) -> bool {
+        let (mut r, mut q) = (ends.ref_begin as usize, ends.read_begin as usize);
+        let (mut score, mut was_gap) = (0, false);
+        for &(op, len) in &alignment.ops {
+            let len = len as usize;
+            let is_gap = op != b'M';
+            if is_gap && was_gap {
+                return false;
+            }
+            was_gap = is_gap;
+            if is_gap {
+                score -= i32::from(GAP_OPEN) + i32::from(GAP_EXTEND) * (len as i32 - 1);
+                if op == b'I' {
+                    q += len
+                } else {
+                    r += len
+                }
+                continue;
+            }
+            let (Some(bases), Some(others)) = (read.get(q..q + len), self.reference.get(r..r + len)) else {
+                return false;
+            };
+            let same = bases.iter().zip(others).filter(|&(a, b)| a == b && *a < 4).count();
+            score += i32::from(MATCH) * same as i32 - i32::from(MISMATCH) * (len - same) as i32;
+            (r, q) = (r + len, q + len);
+        }
+        score == i32::from(ends.score) && (r, q) == (ends.ref_end as usize + 1, ends.read_end as usize + 1)
+    }
+}
+
+/// The releases whose tracebacks differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Release {
+    /// The one Clair3 bundles.
+    Bundled,
+    /// 1.2.5.
+    V1_2_5,
 }
 
 /// `s_align`, without the second-best fields the original never reads.
@@ -100,7 +249,17 @@ struct RawAlignment {
     cigar: Vec<(u8, u32)>,
 }
 
+/// What one pass is to find: the best alignment of `read` to the reference's first `ref_len` bases,
+/// or one that scores `terminate`.
+#[derive(Debug, Clone, Copy)]
+struct Pass<'a> {
+    read: &'a [i8],
+    ref_len: usize,
+    terminate: u16,
+}
+
 /// `alignment_end` (the best one).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct End {
     score: u16,
     reference: i32,
@@ -335,273 +494,6 @@ mod lanes {
             i += step;
         }
         for (index, &value) in hmax.iter().flatten().enumerate() {
-            if value as u16 == max {
-                let temp = (index / 8 + index % 8 * seg_len) as i32;
-                end_read = end_read.min(temp);
-            }
-        }
-        End { score: max, reference: end_ref, read: end_read }
-    }
-}
-
-/// `sw_sse2_byte` and `sw_sse2_word` with SSE2 intrinsics, instruction for instruction (x86-64
-/// always has SSE2).
-#[cfg(target_arch = "x86_64")]
-mod sse2 {
-    use super::{End, GAP_EXTEND, GAP_OPEN};
-    use std::arch::x86_64::{
-        __m128i, _mm_adds_epi16, _mm_adds_epu8, _mm_cmpeq_epi8, _mm_cmpeq_epi16, _mm_cmpgt_epi16, _mm_cvtsi128_si32,
-        _mm_loadu_si128, _mm_max_epi16, _mm_max_epu8, _mm_movemask_epi8, _mm_set1_epi8, _mm_set1_epi16,
-        _mm_setzero_si128, _mm_slli_si128, _mm_srli_si128, _mm_storeu_si128, _mm_subs_epu8, _mm_subs_epu16,
-    };
-
-    /// The query profile as vectors, `lanes` elements each.
-    #[target_feature(enable = "sse2")]
-    fn vectors<T>(profile: &[T], lanes: usize) -> Vec<__m128i> {
-        assert_eq!(size_of::<T>() * lanes, 16);
-        profile
-            .chunks_exact(lanes)
-            // SAFETY: each chunk holds 16 bytes; the load is unaligned.
-            .map(|c| unsafe { _mm_loadu_si128(c.as_ptr().cast::<__m128i>()) })
-            .collect()
-    }
-
-    #[target_feature(enable = "sse2")]
-    fn bytes(v: __m128i) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        // SAFETY: `out` holds 16 bytes; the store is unaligned.
-        unsafe { _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), v) };
-        out
-    }
-
-    #[target_feature(enable = "sse2")]
-    fn words(v: __m128i) -> [i16; 8] {
-        let mut out = [0i16; 8];
-        // SAFETY: `out` holds 16 bytes; the store is unaligned.
-        unsafe { _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), v) };
-        out
-    }
-
-    /// `max16`: the largest unsigned byte.
-    #[target_feature(enable = "sse2")]
-    fn max_u8(v: __m128i) -> u8 {
-        let v = _mm_max_epu8(v, _mm_srli_si128::<8>(v));
-        let v = _mm_max_epu8(v, _mm_srli_si128::<4>(v));
-        let v = _mm_max_epu8(v, _mm_srli_si128::<2>(v));
-        let v = _mm_max_epu8(v, _mm_srli_si128::<1>(v));
-        _mm_cvtsi128_si32(v) as u8
-    }
-
-    /// `max8`: the largest signed word.
-    #[target_feature(enable = "sse2")]
-    fn max_i16(v: __m128i) -> i16 {
-        let v = _mm_max_epi16(v, _mm_srli_si128::<8>(v));
-        let v = _mm_max_epi16(v, _mm_srli_si128::<4>(v));
-        let v = _mm_max_epi16(v, _mm_srli_si128::<2>(v));
-        _mm_cvtsi128_si32(v) as i16
-    }
-
-    /// `sw_sse2_byte`: forward (`reverse = false`) or backward over `reference[..ref_len]`.
-    pub(super) fn sw_byte(
-        reference: &[i8],
-        reverse: bool,
-        ref_len: i32,
-        read_len: i32,
-        profile: &[u8],
-        terminate: u8,
-        bias: u8,
-    ) -> End {
-        // SAFETY: x86-64 always has SSE2.
-        unsafe { byte_kernel(reference, reverse, ref_len, read_len, profile, terminate, bias) }
-    }
-
-    #[target_feature(enable = "sse2")]
-    fn byte_kernel(
-        reference: &[i8],
-        reverse: bool,
-        ref_len: i32,
-        read_len: i32,
-        profile: &[u8],
-        terminate: u8,
-        bias: u8,
-    ) -> End {
-        let seg_len = ((read_len + 15) / 16) as usize;
-        let profile = vectors(profile, 16);
-        let zero = _mm_setzero_si128();
-        let mut max: u8 = 0;
-        let mut end_read = read_len - 1;
-        let mut end_ref: i32 = -1;
-        let mut store = vec![zero; seg_len];
-        let mut load = vec![zero; seg_len];
-        let mut pv_e = vec![zero; seg_len];
-        let mut hmax = vec![zero; seg_len];
-        let gap_o = _mm_set1_epi8(GAP_OPEN as i8);
-        let gap_e = _mm_set1_epi8(GAP_EXTEND as i8);
-        let v_bias = _mm_set1_epi8(bias as i8);
-        let mut max_score = zero;
-        let mut max_mark = zero;
-        let (begin, end, step) = if reverse { (ref_len - 1, -1, -1) } else { (0, ref_len, 1) };
-        let mut i = begin;
-        while i != end {
-            let mut v_f = zero;
-            let mut max_column = zero;
-            let mut v_h = _mm_slli_si128::<1>(store[seg_len - 1]);
-            let base = reference[i as usize] as usize;
-            let v_p = &profile[base * seg_len..(base + 1) * seg_len];
-            std::mem::swap(&mut load, &mut store);
-            for j in 0..seg_len {
-                v_h = _mm_adds_epu8(v_h, v_p[j]);
-                v_h = _mm_subs_epu8(v_h, v_bias);
-                let mut e = pv_e[j];
-                v_h = _mm_max_epu8(v_h, e);
-                v_h = _mm_max_epu8(v_h, v_f);
-                max_column = _mm_max_epu8(max_column, v_h);
-                store[j] = v_h;
-                v_h = _mm_subs_epu8(v_h, gap_o);
-                e = _mm_subs_epu8(e, gap_e);
-                e = _mm_max_epu8(e, v_h);
-                pv_e[j] = e;
-                v_f = _mm_subs_epu8(v_f, gap_e);
-                v_f = _mm_max_epu8(v_f, v_h);
-                v_h = load[j];
-            }
-            // Lazy F loop.
-            let mut j = 0;
-            let mut v_h = store[j];
-            v_f = _mm_slli_si128::<1>(v_f);
-            let all_done = |v_h: __m128i, v_f: __m128i| {
-                _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_subs_epu8(v_f, _mm_subs_epu8(v_h, gap_o)), zero)) == 0xffff
-            };
-            while !all_done(v_h, v_f) {
-                v_h = _mm_max_epu8(v_h, v_f);
-                max_column = _mm_max_epu8(max_column, v_h);
-                store[j] = v_h;
-                v_f = _mm_subs_epu8(v_f, gap_e);
-                j += 1;
-                if j >= seg_len {
-                    j = 0;
-                    v_f = _mm_slli_si128::<1>(v_f);
-                }
-                v_h = store[j];
-            }
-            max_score = _mm_max_epu8(max_score, max_column);
-            if _mm_movemask_epi8(_mm_cmpeq_epi8(max_mark, max_score)) != 0xffff {
-                max_mark = max_score;
-                let temp = max_u8(max_score);
-                if temp > max {
-                    max = temp;
-                    if u32::from(max) + u32::from(bias) >= 255 {
-                        break;
-                    }
-                    end_ref = i;
-                    hmax.copy_from_slice(&store);
-                }
-            }
-            if max_u8(max_column) == terminate {
-                break;
-            }
-            i += step;
-        }
-        for (index, value) in hmax.iter().flat_map(|&v| bytes(v)).enumerate() {
-            if value == max {
-                let temp = (index / 16 + index % 16 * seg_len) as i32;
-                end_read = end_read.min(temp);
-            }
-        }
-        let score = if u32::from(max) + u32::from(bias) >= 255 { 255 } else { u16::from(max) };
-        End { score, reference: end_ref, read: end_read }
-    }
-
-    /// `sw_sse2_word`.
-    pub(super) fn sw_word(
-        reference: &[i8],
-        reverse: bool,
-        ref_len: i32,
-        read_len: i32,
-        profile: &[i16],
-        terminate: u16,
-    ) -> End {
-        // SAFETY: x86-64 always has SSE2.
-        unsafe { word_kernel(reference, reverse, ref_len, read_len, profile, terminate) }
-    }
-
-    #[target_feature(enable = "sse2")]
-    fn word_kernel(
-        reference: &[i8],
-        reverse: bool,
-        ref_len: i32,
-        read_len: i32,
-        profile: &[i16],
-        terminate: u16,
-    ) -> End {
-        let seg_len = ((read_len + 7) / 8) as usize;
-        let profile = vectors(profile, 8);
-        let zero = _mm_setzero_si128();
-        let mut max: u16 = 0;
-        let mut end_read = read_len - 1;
-        let mut end_ref: i32 = 0;
-        let mut store = vec![zero; seg_len];
-        let mut load = vec![zero; seg_len];
-        let mut pv_e = vec![zero; seg_len];
-        let mut hmax = vec![zero; seg_len];
-        let gap_o = _mm_set1_epi16(i16::from(GAP_OPEN));
-        let gap_e = _mm_set1_epi16(i16::from(GAP_EXTEND));
-        let mut max_score = zero;
-        let mut max_mark = zero;
-        let (begin, end, step) = if reverse { (ref_len - 1, -1, -1) } else { (0, ref_len, 1) };
-        let mut i = begin;
-        while i != end {
-            let mut v_f = zero;
-            let mut v_h = _mm_slli_si128::<2>(store[seg_len - 1]);
-            let mut max_column = zero;
-            let base = reference[i as usize] as usize;
-            let v_p = &profile[base * seg_len..(base + 1) * seg_len];
-            std::mem::swap(&mut load, &mut store);
-            for j in 0..seg_len {
-                v_h = _mm_adds_epi16(v_h, v_p[j]);
-                let mut e = pv_e[j];
-                v_h = _mm_max_epi16(v_h, e);
-                v_h = _mm_max_epi16(v_h, v_f);
-                max_column = _mm_max_epi16(max_column, v_h);
-                store[j] = v_h;
-                v_h = _mm_subs_epu16(v_h, gap_o);
-                e = _mm_subs_epu16(e, gap_e);
-                e = _mm_max_epi16(e, v_h);
-                pv_e[j] = e;
-                v_f = _mm_subs_epu16(v_f, gap_e);
-                v_f = _mm_max_epi16(v_f, v_h);
-                v_h = load[j];
-            }
-            // Lazy F loop.
-            'lazy: for _ in 0..8 {
-                v_f = _mm_slli_si128::<2>(v_f);
-                for slot in store.iter_mut() {
-                    let mut v_h = _mm_max_epi16(*slot, v_f);
-                    max_column = _mm_max_epi16(max_column, v_h);
-                    *slot = v_h;
-                    v_h = _mm_subs_epu16(v_h, gap_o);
-                    v_f = _mm_subs_epu16(v_f, gap_e);
-                    if _mm_movemask_epi8(_mm_cmpgt_epi16(v_f, v_h)) == 0 {
-                        break 'lazy;
-                    }
-                }
-            }
-            max_score = _mm_max_epi16(max_score, max_column);
-            if _mm_movemask_epi8(_mm_cmpeq_epi16(max_mark, max_score)) != 0xffff {
-                max_mark = max_score;
-                let temp = max_i16(max_score) as u16;
-                if temp > max {
-                    max = temp;
-                    end_ref = i;
-                    hmax.copy_from_slice(&store);
-                }
-            }
-            if max_i16(max_column) as u16 == terminate {
-                break;
-            }
-            i += step;
-        }
-        for (index, value) in hmax.iter().flat_map(|&v| words(v)).enumerate() {
             if value as u16 == max {
                 let temp = (index / 8 + index % 8 * seg_len) as i32;
                 end_read = end_read.min(temp);
@@ -885,56 +777,159 @@ use lanes::{sw_byte, sw_word};
 #[cfg(target_arch = "aarch64")]
 use neon::{sw_byte, sw_word};
 #[cfg(target_arch = "x86_64")]
-use sse2::{sw_byte, sw_word};
+use x86::{sw_byte, sw_words};
+
+/// The 16-bit pass for each of `passes`, all in one direction.
+#[cfg(not(target_arch = "x86_64"))]
+fn sw_words(reference: &[i8], reverse: bool, passes: &[Pass<'_>]) -> Vec<End> {
+    let pass = |pass: &Pass<'_>| {
+        let profile = profile(pass.read, &score_matrix(), 8, |v| v.map_or(0, i16::from));
+        sw_word(reference, reverse, pass.ref_len as i32, pass.read.len() as i32, &profile, pass.terminate)
+    };
+    passes.iter().map(pass).collect()
+}
+
+/// Whether the 8-bit pass is sure to overflow: the sequences have so much in common side by side,
+/// counted from where both start or from where both end.
+fn is_too_much_for_bytes(read: &[i8], reference: &[i8], matrix: &[i8; N * N], bias: u8) -> bool {
+    fn reaches(mut scores: impl Iterator<Item = i8>, much: i32) -> bool {
+        let mut score = 0;
+        scores.any(|s| {
+            score = (score + i32::from(s)).max(0);
+            score >= much
+        })
+    }
+    let much = 255 - i32::from(bias);
+    let score = |(&a, &b): (&i8, &i8)| matrix[a as usize * N + b as usize];
+    reaches(read.iter().zip(reference).map(score), much)
+        || reaches(read.iter().rev().zip(reference.iter().rev()).map(score), much)
+}
+
+/// Where the best alignment starts and ends, and its score on the way there and back.
+#[derive(Debug, Clone, Copy, Default)]
+struct Ends {
+    score: u16,
+    backward_score: u16,
+    ref_begin: i32,
+    ref_end: i32,
+    read_begin: i32,
+    read_end: i32,
+    /// Whether they are the textbook's: no alignment that ends there scores as much and starts later.
+    is_textbook: bool,
+}
+
+impl Ends {
+    /// The first two passes of `ssw_align` for each of `reads`: the best score and where it ends,
+    /// then, over the reversed read prefix, where it begins.
+    fn find_each(reads: &[Vec<i8>], reference: &[i8], matrix: &[i8; N * N]) -> Vec<Self> {
+        let bias = matrix.iter().map(|&v| v.min(0)).min().unwrap_or(0).unsigned_abs();
+        let byte_pass = |read: &[i8], reverse: bool, ref_len: i32, terminate: u8| {
+            let profile = profile(read, matrix, 16, |v| v.map_or(bias, |s| (i16::from(s) + i16::from(bias)) as u8));
+            sw_byte(reference, reverse, ref_len, read.len() as i32, &profile, terminate, bias)
+        };
+        // Those the 8-bit pass overflows on, for which it returns 255, take the 16-bit one.
+        let mut lasts: Vec<Option<End>> = reads
+            .iter()
+            .map(|read| {
+                (!is_too_much_for_bytes(read, reference, matrix, bias))
+                    .then(|| byte_pass(read, false, reference.len() as i32, u8::MAX))
+                    .filter(|end| end.score != 255)
+            })
+            .collect();
+        let wide: Vec<usize> = (0..reads.len()).filter(|&i| lasts[i].is_none()).collect();
+        let passes: Vec<Pass<'_>> =
+            wide.iter().map(|&i| Pass { read: &reads[i], ref_len: reference.len(), terminate: u16::MAX }).collect();
+        for (&i, end) in wide.iter().zip(sw_words(reference, false, &passes)) {
+            lasts[i] = Some(end);
+        }
+        let lasts: Vec<End> = lasts.into_iter().map(|end| end.expect("every read had a pass")).collect();
+
+        // The beginning: align the reversed read prefix backwards from the end.
+        let prefixes: Vec<Vec<i8>> = reads
+            .iter()
+            .zip(&lasts)
+            .map(|(read, last)| read[..=last.read as usize].iter().rev().copied().collect())
+            .collect();
+        let passes: Vec<Pass<'_>> = wide
+            .iter()
+            .map(|&i| Pass {
+                read: &prefixes[i],
+                ref_len: (lasts[i].reference + 1) as usize,
+                terminate: lasts[i].score,
+            })
+            .collect();
+        let mut firsts: Vec<Option<End>> = vec![None; reads.len()];
+        for (&i, end) in wide.iter().zip(sw_words(reference, true, &passes)) {
+            firsts[i] = Some(end);
+        }
+        lasts
+            .iter()
+            .zip(firsts)
+            .zip(&prefixes)
+            .map(|((last, first), prefix)| {
+                let first = first.unwrap_or_else(|| byte_pass(prefix, true, last.reference + 1, last.score as u8));
+                Self {
+                    score: last.score,
+                    backward_score: first.score,
+                    ref_begin: first.reference,
+                    ref_end: last.reference,
+                    read_begin: last.read - first.read,
+                    read_end: last.read,
+                    is_textbook: false,
+                }
+            })
+            .collect()
+    }
+
+    /// The last pass of `ssw_align`: the operations between the ends.
+    fn trace(&self, read: &[i8], reference: &[i8], matrix: &[i8; N * N], release: Release) -> Option<Vec<(u8, u32)>> {
+        let sub_ref = (self.ref_end - self.ref_begin + 1) as usize;
+        let sub_read = (self.read_end - self.read_begin + 1) as usize;
+        if release == Release::V1_2_5 {
+            let aligned = &reference[self.ref_begin as usize..=self.ref_end as usize];
+            let read = &read[self.read_begin as usize..=self.read_end as usize];
+            let trace = if self.is_textbook { trace::trace_the_best } else { trace::trace };
+            if let Some(ops) = trace(aligned, read, i32::from(self.score)) {
+                return Some(ops);
+            }
+        }
+        let band_width = (sub_ref as i32 - sub_read as i32).abs() + 1;
+        banded_sw(
+            &reference[self.ref_begin as usize..],
+            &read[self.read_begin as usize..],
+            sub_ref,
+            sub_read,
+            i32::from(self.score),
+            band_width,
+            matrix,
+            release,
+        )
+    }
+}
 
 /// `ssw_init(read, ..., score_size = 2)` then `ssw_align(..., flag = 0x0f, 0, 32767, maskLen)`.
 fn ssw_align(read: &[i8], reference: &[i8], matrix: &[i8; N * N], _mask_len: i32) -> RawAlignment {
-    let bias = matrix.iter().map(|&v| v.min(0)).min().unwrap_or(0).unsigned_abs();
-    let ref_len = reference.len() as i32;
-    let read_len = read.len() as i32;
-    let byte_profile =
-        |r: &[i8]| profile(r, matrix, 16, |v| v.map_or(bias, |s| (i16::from(s) + i16::from(bias)) as u8));
-    let word_profile = |r: &[i8]| profile(r, matrix, 8, |v| v.map_or(0, i16::from));
-    let mut word = false;
-    let mut best = sw_byte(reference, false, ref_len, read_len, &byte_profile(read), u8::MAX, bias);
-    if best.score == 255 {
-        best = sw_word(reference, false, ref_len, read_len, &word_profile(read), u16::MAX);
-        word = true;
-    }
-    let (score1, ref_end1, read_end1) = (best.score, best.reference, best.read);
-
-    // The beginning: align the reversed read prefix backwards from the end.
-    let reversed: Vec<i8> = (0..=read_end1).rev().map(|i| read[i as usize]).collect();
-    let back = if word {
-        sw_word(reference, true, ref_end1 + 1, read_end1 + 1, &word_profile(&reversed), score1)
-    } else {
-        sw_byte(reference, true, ref_end1 + 1, read_end1 + 1, &byte_profile(&reversed), score1 as u8, bias)
-    };
-    let ref_begin1 = back.reference;
-    let read_begin1 = read_end1 - back.read;
-
-    if ref_begin1 < 0 || read_begin1 < 0 {
+    let ends = Ends::find_each(&[read.to_vec()], reference, matrix).pop().expect("the read's");
+    let cigar = if ends.ref_begin < 0 || ends.read_begin < 0 {
         // Nothing aligned (score 0): the C code runs the banded alignment on `ref - 1`, one
         // base before the reference, which gives a single `M`.
-        return RawAlignment { score1, ref_begin1, ref_end1, read_begin1, read_end1, cigar: vec![(b'M', 1)] };
+        vec![(b'M', 1)]
+    } else {
+        ends.trace(read, reference, matrix, Release::Bundled).expect("SSW trace back error")
+    };
+    RawAlignment {
+        score1: ends.score,
+        ref_begin1: ends.ref_begin,
+        ref_end1: ends.ref_end,
+        read_begin1: ends.read_begin,
+        read_end1: ends.read_end,
+        cigar,
     }
-    let sub_ref = (ref_end1 - ref_begin1 + 1) as usize;
-    let sub_read = (read_end1 - read_begin1 + 1) as usize;
-    let band_width = (sub_ref as i32 - sub_read as i32).abs() + 1;
-    let cigar = banded_sw(
-        &reference[ref_begin1 as usize..],
-        &read[read_begin1 as usize..],
-        sub_ref,
-        sub_read,
-        i32::from(score1),
-        band_width,
-        matrix,
-    );
-    RawAlignment { score1, ref_begin1, ref_end1, read_begin1, read_end1, cigar }
 }
 
-/// `banded_sw`: the traceback of the best alignment, widening the band until it reaches
-/// `score`.
+/// `banded_sw`: the traceback of the best alignment, widening the band until it reaches `score`
+/// or, in 1.2.5, holds everything. `None` is that function's "Trace back error".
+#[expect(clippy::too_many_arguments, reason = "the C function's own")]
 fn banded_sw(
     reference: &[i8],
     read: &[i8],
@@ -943,7 +938,8 @@ fn banded_sw(
     score: i32,
     mut band_width: i32,
     matrix: &[i8; N * N],
-) -> Vec<(u8, u32)> {
+    release: Release,
+) -> Option<Vec<(u8, u32)>> {
     let (gap_o, gap_e) = (i32::from(GAP_OPEN), i32::from(GAP_EXTEND));
     let mut direction: Vec<i8>;
     let mut width_d;
@@ -1006,38 +1002,44 @@ fn banded_sw(
             h_b[1..=u].copy_from_slice(&h_c[1..=u]);
         }
         band_width *= 2;
-        if max >= score {
+        if max >= score || (release == Release::V1_2_5 && band_width as usize > ref_len.max(read_len)) {
             break;
         }
     }
     band_width /= 2;
 
-    // Traceback from the end of both sequences.
+    // Traceback from the end of both sequences. 1.2.5 goes on along the first base of the read,
+    // and stops at the first of the reference.
     let (mut i, mut j) = (read_len as i32 - 1, ref_len as i32 - 1);
     let mut e = 0u32;
-    let mut line = width_d * i as usize * 3;
+    let mut line = width_d as isize * i as isize * 3;
     let (mut op, mut prev_op) = (b'M', b'M');
     let mut matrix_id = 2;
     let mut cigar: Vec<(u8, u32)> = Vec::new();
-    while i > 0 {
-        match direction[line + set_d(band_width, i, j, matrix_id)] {
+    let goes_on = |i: i32, j: i32| match release {
+        Release::Bundled => i > 0,
+        Release::V1_2_5 => i >= 0 && j > 0,
+    };
+    while goes_on(i, j) {
+        let cell = line + (j - (i - band_width).max(0)) as isize * 3 + matrix_id;
+        match usize::try_from(cell).ok().and_then(|cell| direction.get(cell)).copied().unwrap_or(0) {
             1 => {
                 i -= 1;
                 j -= 1;
                 matrix_id = 2;
-                line -= width_d * 3;
+                line -= width_d as isize * 3;
                 op = b'M';
             }
             2 => {
                 i -= 1;
                 matrix_id = 0;
-                line -= width_d * 3;
+                line -= width_d as isize * 3;
                 op = b'I';
             }
             3 => {
                 i -= 1;
                 matrix_id = 2;
-                line -= width_d * 3;
+                line -= width_d as isize * 3;
                 op = b'I';
             }
             4 => {
@@ -1050,7 +1052,7 @@ fn banded_sw(
                 matrix_id = 2;
                 op = b'D';
             }
-            other => unreachable!("SSW trace back error: {other}"),
+            _ => return None,
         }
         if op == prev_op {
             e += 1;
@@ -1067,7 +1069,7 @@ fn banded_sw(
         cigar.push((b'M', 1));
     }
     cigar.reverse();
-    cigar
+    Some(cigar)
 }
 
 /// `ConvertAlignment` then `CalculateNumberMismatch`: soft clips around the traceback, with
@@ -1141,8 +1143,84 @@ fn match_mismatch_cigar(alignment: &Alignment, ops: &[(u8, u32)], reference: &[i
     out
 }
 
+/// Sequences for tests, as codes.
+#[cfg(test)]
+mod random {
+    /// A xorshift generator.
+    pub(super) struct Random(u64);
+
+    impl Random {
+        pub(super) fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        pub(super) fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        /// A base, sometimes `N`.
+        fn base(&mut self) -> i8 {
+            if self.below(200) == 0 { 4 } else { self.below(4) as i8 }
+        }
+
+        fn bases(&mut self, n: usize) -> Vec<i8> {
+            (0..n).map(|_| self.base()).collect()
+        }
+
+        /// Up to `longest` bases, a third of the time with a repeated unit in them.
+        pub(super) fn reference(&mut self, longest: usize) -> Vec<i8> {
+            let len = 1 + self.below(longest);
+            let mut bases = self.bases(len);
+            if self.below(3) == 0 {
+                let len = 1 + self.below(30);
+                let unit = self.bases(len);
+                let at = self.below(bases.len());
+                let times = self.below(12);
+                bases.splice(at..at, unit.repeat(times));
+                bases.truncate(longest);
+            }
+            bases
+        }
+
+        /// A part of `reference`, with bases changed, put in, left out and put for others, up to
+        /// 100 at a time; or, now and then, something else.
+        pub(super) fn read(&mut self, reference: &[i8]) -> Vec<i8> {
+            if self.below(10) == 0 {
+                let len = 1 + self.below(400);
+                return self.bases(len);
+            }
+            let whole = self.below(2) == 0;
+            let start = if whole { 0 } else { self.below(reference.len()) };
+            let len = if whole { reference.len() } else { 1 + self.below(reference.len() - start) };
+            let mut read = reference[start..start + len].to_vec();
+            for _ in 0..self.below(6) {
+                let at = self.below(read.len());
+                let longest = if self.below(2) == 0 { 3 } else { 100 };
+                let out = self.below(longest).min(read.len() - at);
+                let len = self.below(longest);
+                let other = self.bases(len);
+                let mut others = [(at..at, other.clone()), (at..at + out, Vec::new()), (at..at + out, other)];
+                let (range, bases) = std::mem::take(&mut others[self.below(3)]);
+                read.splice(range, bases);
+                if read.is_empty() {
+                    read.push(0);
+                }
+            }
+            for _ in 0..self.below(5) {
+                let at = self.below(read.len());
+                read[at] = self.base();
+            }
+            read
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::random::Random;
     use super::*;
 
     /// Opt-in: `SNV_SSW_CASES` holds `reference<TAB>query` lines and `SNV_SSW_EXPECTED`
@@ -1172,63 +1250,155 @@ mod tests {
         assert!(checked > 0);
     }
 
-    /// The SSE2 or NEON kernels (`sw_word`, `sw_byte` on x86-64 and aarch64) against the
-    /// lane-by-lane emulation, both directions, with and without an early stop: on random
-    /// references with `N`s, and on reads copied from them with substitutions and indels (long
-    /// enough to overflow the 8-bit kernel) or unrelated.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    /// The kernels against the lane-by-lane emulation, both directions, with and without an early
+    /// stop, several reads of different lengths at a time.
     #[test]
-    fn vector_kernels_match_the_emulation() {
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    fn kernels_match_the_emulation() {
+        let mut random = Random::new(0x9e37_79b9_7f4a_7c15);
+        let matrix = score_matrix();
+        let bias = MISMATCH as u8;
+        let (mut checked, mut overflowing) = (0, 0);
+        for _ in 0..2000 {
+            let reference = random.reference(400);
+            let reads: Vec<Vec<i8>> = (0..=random.below(8)).map(|_| random.read(&reference)).collect();
+            for reverse in [false, true] {
+                let mut passes = Vec::new();
+                let mut wanted = Vec::new();
+                for read in &reads {
+                    let (ref_len, read_len) = (1 + random.below(reference.len()), read.len() as i32);
+                    let ref_len = if reverse { ref_len } else { reference.len() };
+                    let span = ref_len as i32;
+                    let word = profile(read, &matrix, 8, |v| v.map_or(0, i16::from));
+                    let byte =
+                        profile(read, &matrix, 16, |v| v.map_or(bias, |s| (i16::from(s) + i16::from(bias)) as u8));
+                    let full = lanes::sw_word(&reference, reverse, span, read_len, &word, u16::MAX);
+                    let terminate = if random.below(2) == 0 { full.score } else { u16::MAX };
+                    passes.push(Pass { read, ref_len, terminate });
+                    wanted.push(lanes::sw_word(&reference, reverse, span, read_len, &word, terminate));
+                    if !reverse && is_too_much_for_bytes(read, &reference, &matrix, bias) {
+                        assert_eq!(lanes::sw_byte(&reference, false, span, read_len, &byte, u8::MAX, bias).score, 255);
+                        overflowing += 1;
+                    }
+                    let terminate = terminate.min(255) as u8;
+                    assert_eq!(
+                        sw_byte(&reference, reverse, span, read_len, &byte, terminate, bias),
+                        lanes::sw_byte(&reference, reverse, span, read_len, &byte, terminate, bias)
+                    );
+                }
+                assert_eq!(sw_words(&reference, reverse, &passes), wanted);
+                #[cfg(target_arch = "x86_64")]
+                x86::tests::each_width_finds(&reference, reverse, &passes, &wanted);
+                checked += passes.len();
+            }
+        }
+        assert!(checked > 10_000 && overflowing > 1000, "{checked} passes, {overflowing} too much for bytes");
+    }
+
+    /// The quick way to release 1.2.5's alignments gives those of its own passes, which a few reads
+    /// are left to: such as have bases put for others, an insertion beside a deletion.
+    #[test]
+    fn the_quick_way_finds_what_the_library_does() {
+        let mut random = Random::new(0xbb67_ae85_84ca_a73b);
+        let (mut checked, mut left_to_it) = (0, 0);
+        for _ in 0..4000 {
+            let most = if random.below(20) == 0 { 3000 } else { 300 };
+            let aligner = Aligner { reference: random.reference(most), matrix: score_matrix() };
+            let reads: Vec<Vec<i8>> = (0..1 + random.below(9)).map(|_| random.read(&aligner.reference)).collect();
+            let wanted = aligner.align_by_the_library(&reads);
+            let letters: Vec<Vec<u8>> =
+                reads.iter().map(|read| read.iter().map(|&code| b"ACGTN"[code as usize]).collect()).collect();
+            let queries: Vec<&[u8]> = letters.iter().map(Vec::as_slice).collect();
+            assert_eq!(aligner.align_each_1_2_5(&queries), wanted, "{:?} {reads:?}", aligner.reference);
+            checked += reads.len();
+            left_to_it += aligner
+                .align_by_the_textbook((0..reads.len()).collect(), reads, &mut vec![None; queries.len()])
+                .0
+                .len();
+        }
+        assert!(checked > 15_000 && left_to_it > 100, "{checked} reads, {left_to_it} left to the library's passes");
+        assert!(left_to_it * 2 < checked || !cfg!(target_arch = "x86_64"), "{left_to_it} of {checked}");
+    }
+
+    /// Several reads at once give what each alone does, empty ones and unlike ones among them.
+    #[test]
+    fn reads_do_not_depend_on_each_other() {
+        let mut random = Random::new(0x1357_9bdf_0246_8ace);
+        for _ in 0..500 {
+            let letters = |codes: &[i8]| codes.iter().map(|&code| b"ACGTN"[code as usize]).collect::<Vec<u8>>();
+            let reference = random.reference(300);
+            let mut reads: Vec<Vec<u8>> = (0..10).map(|_| letters(&random.read(&reference))).collect();
+            reads[random.below(10)].clear();
+            let aligner = Aligner::new(&letters(&reference));
+            let reads: Vec<&[u8]> = reads.iter().map(Vec::as_slice).collect();
+            let alone: Vec<Option<LocalAlignment>> = reads.iter().map(|read| aligner.align_1_2_5(read)).collect();
+            assert_eq!(aligner.align_each_1_2_5(&reads), alone);
+        }
+        assert_eq!(Aligner::new(b"").align_each_1_2_5(&[b"ACGT", b""]), [None, None]);
+    }
+
+    /// The `M`, `I` and `D` operations of a cigar with `=` and `X`.
+    fn operations(cigar: &str) -> Vec<(u8, u32)> {
+        let mut ops: Vec<(u8, u32)> = Vec::new();
+        for part in cigar.split_inclusive(|c: char| !c.is_ascii_digit()) {
+            let (len, op) = part.split_at(part.len() - 1);
+            let len: u32 = len.parse().expect("a length");
+            let op = if matches!(op, "=" | "X") { b'M' } else { op.as_bytes()[0] };
+            match ops.last_mut() {
+                Some(last) if last.0 == op => last.1 += len,
+                _ if op == b'S' => {}
+                _ => ops.push((op, len)),
+            }
+        }
+        ops
+    }
+
+    /// The two releases differ only where the bundled one goes on widening its band, or its
+    /// traceback runs past an end: not on reads that resemble the reference.
+    #[test]
+    fn releases_agree_on_reads_of_the_reference() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut next = move |n: usize| {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
             (state % n as u64) as usize
         };
-        let matrix = score_matrix();
-        let bias = MISMATCH as u8;
-        let base = |next: &mut dyn FnMut(usize) -> usize| if next(50) == 0 { 4 } else { next(4) as i8 };
-        let mut checked = 0;
-        for case in 0..4000 {
-            let ref_len = 1 + next(400);
-            let reference: Vec<i8> = (0..ref_len).map(|_| base(&mut next)).collect();
-            let mut read: Vec<i8> = if case % 4 == 0 {
-                (0..1 + next(300)).map(|_| base(&mut next)).collect()
-            } else {
-                let start = next(ref_len);
-                reference[start..start + 1 + next((ref_len - start).min(300))].to_vec()
-            };
-            for _ in 0..next(10) {
+        for _ in 0..2000 {
+            let reference: Vec<u8> = (0..1 + next(300)).map(|_| b"ACGT"[next(4)]).collect();
+            let start = next(reference.len());
+            let mut read = reference[start..start + 1 + next(reference.len() - start)].to_vec();
+            for _ in 0..next(6) {
                 let at = next(read.len());
-                match next(3) {
-                    0 => read[at] = base(&mut next),
-                    1 => read.insert(at, base(&mut next)),
-                    _ if read.len() > 1 => {
-                        read.remove(at);
-                    }
-                    _ => {}
+                let edit = next(3);
+                if edit == 0 {
+                    read[at] = b"ACGT"[next(4)];
+                } else if edit == 1 {
+                    read.insert(at, b"ACGT"[next(4)]);
+                } else if read.len() > 1 {
+                    read.remove(at);
                 }
             }
-            let read_len = read.len() as i32;
-            let byte = profile(&read, &matrix, 16, |v| v.map_or(bias, |s| (i16::from(s) + i16::from(bias)) as u8));
-            let word = profile(&read, &matrix, 8, |v| v.map_or(0, i16::from));
-            let span = 1 + next(ref_len) as i32;
-            for reverse in [false, true] {
-                let full = lanes::sw_word(&reference, reverse, span, read_len, &word, u16::MAX);
-                for terminate in [u16::MAX, full.score] {
-                    let want = lanes::sw_word(&reference, reverse, span, read_len, &word, terminate);
-                    let got = sw_word(&reference, reverse, span, read_len, &word, terminate);
-                    assert_eq!((got.score, got.reference, got.read), (want.score, want.reference, want.read));
-                    let terminate = terminate.min(255) as u8;
-                    let want = lanes::sw_byte(&reference, reverse, span, read_len, &byte, terminate, bias);
-                    let got = sw_byte(&reference, reverse, span, read_len, &byte, terminate, bias);
-                    assert_eq!((got.score, got.reference, got.read), (want.score, want.reference, want.read));
-                    checked += 1;
-                }
-            }
+            let aligner = Aligner::new(&reference);
+            let bundled = aligner.align(&read).expect("neither is empty");
+            let Some(new) = aligner.align_1_2_5(&read) else {
+                assert_eq!(bundled.score, 0);
+                continue;
+            };
+            assert_eq!(
+                (bundled.score, bundled.ref_begin as u32, bundled.query_begin as u32, bundled.query_end as u32),
+                (new.score, new.ref_begin, new.query_begin, new.query_end)
+            );
+            assert_eq!(operations(&bundled.cigar), new.ops);
         }
-        assert_eq!(checked, 16_000);
+    }
+
+    #[test]
+    fn release_1_2_5_leaves_out_clips_and_finds_nothing_in_n() {
+        let aligner = Aligner::new(b"GGGGGACGTTCGTACGTAAAAA");
+        let a = aligner.align_1_2_5(b"CCACGTACGTACGT").expect("aligned");
+        assert_eq!((a.score, a.ref_begin, a.query_begin, a.query_end), (4 * 11 - 6, 5, 2, 13));
+        assert_eq!(a.ops, [(b'M', 12)]);
+        assert_eq!(aligner.align_1_2_5(b"NNNN"), None);
     }
 
     #[test]

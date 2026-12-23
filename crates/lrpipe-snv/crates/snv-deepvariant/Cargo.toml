@@ -1,0 +1,28 @@
+[package]
+name = "snv-deepvariant"
+description = "DeepVariant 1.10.0's PacBio HiFi small variant calling in Rust, with DeepVariant's own model weights"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "BSD-3-Clause"
+publish = false
+
+[dependencies]
+lrpipe-reads.workspace = true
+pasta.workspace = true
+snv-ssw.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+md-5.workspace = true
+snv-infer.workspace = true
+
+[lints.rust]
+missing_debug_implementations = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"

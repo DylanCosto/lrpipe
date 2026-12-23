@@ -64,6 +64,11 @@ impl GvcfArgs {
         self.gvcf
     }
 
+    /// `--base-err` and `--gq-bin-size`, and whether each is set to something else than usual.
+    pub(crate) fn changed(&self) -> [(&'static str, bool); 2] {
+        [("--base-err", self.base_err != 0.001), ("--gq-bin-size", self.gq_bin_size != 5)]
+    }
+
     /// The PL field of the pileup and full-alignment VCFs.
     pub(crate) fn likelihoods(&self) -> Likelihoods {
         if self.gvcf { Likelihoods::Write } else { Likelihoods::Omit }

@@ -5,7 +5,8 @@ An unofficial Rust port of [Clair3](https://github.com/HKU-BAL/Clair3) v2.0.3, a
 models with its own networks in Rust, on the CPU or an NVIDIA GPU, without libtorch or Python.
 In comparisons using the same read order, its PASS calls agree with Clair3's on 99.8-100%
 ([Networks](#networks)). An opt-in [approximate mode](#approximate-mode) trades a little of that
-agreement for speed. Not affiliated with the Clair3 authors; see
+agreement for speed. With `--caller deepvariant` it calls PacBio HiFi reads as DeepVariant 1.10.0
+does instead ([DeepVariant](#deepvariant)). Not affiliated with the authors of either; see
 [Acknowledgements](#acknowledgements).
 
 ## Status
@@ -642,6 +643,118 @@ gVCF's, found reviewing `lrpipe run --gvcf`):
   reference splits blocks (an IUPAC base joins its neighbours). (Its merge of calls and blocks
   is fixed: see above.)
 
+## DeepVariant
+
+`lrpipe-snv run --caller deepvariant` calls PacBio HiFi reads as
+[DeepVariant](https://github.com/google/deepvariant) 1.10.0 does with its PacBio model, whose
+networks it runs in Rust, on the CPU or an NVIDIA GPU. `--caller clair3` stays the default, and
+nothing of it changes.
+
+```
+lrpipe-snv run --caller deepvariant --platform hifi --bam HG002.bam --ref GRCh38.fa \
+  --model-path deepvariant-1.10.0/models/pacbio --output hg002 --threads 16 --device cuda:0 --gvcf
+```
+
+One process does what DeepVariant's three programs do, without Python, TensorFlow or JAX, and
+without files between the steps:
+
+| step | DeepVariant | here |
+|---|---|---|
+| candidates from the reads' alleles, in partitions of 25 kb | `make_examples`: `allelecounter`, `variant_calling_multisample` | `snv-deepvariant`: `reads`, `alleles` |
+| haplotypes of a partition's reads | `direct_phasing` | `phasing` |
+| the small model, which settles the clear candidates | `small_model` (Keras, on JAX) | `small_model`; `snv-infer` |
+| images of the other candidates | `pileup_image_native`, `alt_aligned_pileup_lib` (SSW) | `pileup`, `realign`; `snv-ssw` |
+| the main network, an InceptionV3 | `call_variants` (Keras, on TensorFlow) | `snv-infer` |
+| genotypes, overlapping calls, phase sets, VCF and gVCF | `postprocess_variants` | `calls`, `conflicts`, `phase_sets`, `assemble`, `vcf`, `gvcf` |
+
+### DeepVariant's models
+
+The weights are DeepVariant's own. lrpipe neither includes nor fetches them; the container image
+`google/deepvariant:1.10.0` has them in `/opt/models/pacbio` (88 MB) and
+`/opt/smallmodels/pacbio` (6 MB). `--model-path` names the first directory, and
+`--small-model-path` the `model.keras` of the second, which is looked for in
+`../../smallmodels/pacbio` from the first if it is not given. A model whose
+`model.example_info.json` has other settings (of another version, or for other reads) is refused.
+DeepVariant's README says that its models were only trained on human data, and that it is not
+intended to be a medical device or for clinical use.
+
+### Options and output
+
+- `merge_output.vcf.gz` has the calls that pass. With `--print-ref-calls` it also has the
+  candidates that turned out not to be variants (`RefCall`, `NoCall`), as DeepVariant's own VCF
+  does. `--gvcf` writes `merge_output.gvcf.gz` with DeepVariant's blocks. The fields are
+  DeepVariant's too: `GT:GQ:DP:AD:VAF:PL`, `MID` for the network that gave the answer, and `PS`.
+- chr1-22, X and Y are called unless `--bed-fn` or `--ctg-name` say otherwise, as with Clair3.
+  `--include-all-ctgs` calls what DeepVariant calls by itself: chrM too, but not the decoys and
+  the alternate and unplaced contigs of human references.
+- `--gender male` with `--par-regions-bed` is DeepVariant's `--haploid_contigs` and
+  `--par_regions_bed` for chrX and chrY.
+- `--enable-phasing` phases the calls once more along whole contigs with lrpipe-phase
+  (`phased_merge_output.vcf.gz`). DeepVariant phases within its partitions and joins those that
+  reads span; its phase sets stay in `merge_output.vcf.gz`.
+- Options that only Clair3's method has are refused, as are other reads than HiFi (`--platform`)
+  and Apple GPUs.
+
+DeepVariant's settings for PacBio reads are those that `run_deepvariant --model_type PACBIO`
+uses; they cannot be changed. Of what DeepVariant can do, its other models (Illumina, ONT,
+MAS-Seq, hybrid), local realignment (which its PacBio mode has off), methylation-aware phasing,
+known variants as candidates, and several samples are not here.
+
+### Agreement with DeepVariant
+
+Every step was compared with what DeepVariant itself has at that point, on Revio HiFi reads of
+HG002: on seven groups of partitions the reads chosen, alleles, haplotypes, small-model inputs and
+images were the same bytes, and from DeepVariant's own network answers so were its VCF and gVCF of
+chr20-22, header lines apart. What is left are the networks' last bits, which depend on the
+hardware in DeepVariant too:
+
+- The main network's probabilities on the CPU are within 3.5e-6 of TensorFlow's, and on a GPU
+  within 0.0013. cuDNN rounds the operands of all but the first convolution to TF32 there, and so
+  do lrpipe-snv's kernels, but the sums are in another order.
+- The small model's are to the last bit those that DeepVariant has on a Xeon with AVX-512 and 24
+  CPUs, on any machine and with any `--threads`. On another kind of CPU, or with fewer CPUs to run
+  on, DeepVariant's own differ in that bit, which moves the largest QUALs.
+
+On chr20-22 with the networks on the CPU in both, 561,273 of the VCF's 561,678 records are the same
+text as DeepVariant's, and the other 405 differ only in the last digits of QUAL, GQ or PL. On the
+GPU (one L40S for both) 555,861 are the same text; of the other 5,817, 23 have another genotype or
+filter, and the rest another QUAL (by 0.8 at most), GQ or PL. Two runs of DeepVariant itself, on
+different machines, differ in 5,859, of which 33 in the genotype or filter.
+
+On the whole genome, against a run of DeepVariant on another machine, 71,738 of 8,775,030
+candidate sites differ: 71,431 only in QUAL, GQ or PL, 284 in the genotype or filter, and 23 in the
+alleles. Against GIAB's truth sets the two are the same but for a few variants:
+
+| HG002, chr1-22 | SNP FN | FP | F1 | INDEL FN | FP | F1 |
+|---|---|---|---|---|---|---|
+| v4.2.1, DeepVariant 1.10.0 | 2,430 | 1,719 | 0.999384 | 880 | 980 | 0.998264 |
+| v4.2.1, lrpipe-snv | 2,429 | 1,718 | 0.999384 | 881 | 981 | 0.998263 |
+| v5.0q, DeepVariant 1.10.0 | 10,478 | 6,235 | 0.997657 | 14,029 | 10,235 | 0.985871 |
+| v5.0q, lrpipe-snv | 10,476 | 6,232 | 0.997657 | 14,027 | 10,235 | 0.985872 |
+
+[VALIDATION.md](VALIDATION.md#deepvariants-calling-hg002-hifi-whole-genome-chr1-22) has them by
+difficult region.
+
+### Speed
+
+HG002 (Revio HiFi, 46x, a CRAM) with a gVCF, on 16 threads of a Xeon Gold 5418Y and one L40S,
+2026-12-23:
+
+| | DeepVariant 1.10.0 | lrpipe-snv |
+|---|---|---|
+| chr20-22 | 789 s, 8,274 CPU-s, 11.6 GiB | 12 s, 114 CPU-s, 4.4 GiB |
+| whole genome | 3 h 16 min, 148,518 CPU-s, 11.5 GiB ¹ | 2 min 15 s, 1,520 CPU-s, 6.4 GiB |
+
+¹ On another alignment of the same reads.
+
+With 4 threads and the GPU, chr20-22 takes 30 s and 2.1 GiB. Without a GPU it takes 78 s with 20
+threads and 470 s with 4, in 3.6 and 1.3 GiB. `--enable-phasing` adds 1 min 57 s to the whole
+genome, and lrpipe-phase then has the peak memory, 15.3 GiB.
+
+The first run with a new GPU driver or a new build of lrpipe-snv compiles the GPU's kernels, which
+takes some 6 s. The driver keeps them in the user's home directory (`~/.nv/ComputeCache`); where
+that does not last, as in most containers, every run compiles them.
+
 ## Building
 
 lrpipe-snv is part of the lrpipe workspace: `lrpipe snv` runs it (with `run` implied), and it also
@@ -675,12 +788,13 @@ needs nothing from it.
 ### Releases
 
 lrpipe's release bundle (`tools/release_build.sh` in lrpipe) carries `lrpipe` and
-`lrpipe-snv` with the other tools' binaries, `LICENSE-CLAIR3`, and lrpipe-phase's and pasta's licenses;
+`lrpipe-snv` with the other tools' binaries, `LICENSE-CLAIR3`, `LICENSE-DEEPVARIANT`, and
+lrpipe-phase's and pasta's licenses;
 lrpipe's `Dockerfile` puts it in a container image. The bundle needs glibc 2.28 or later and, on
 a GPU, the NVIDIA driver and NVRTC at run time. Built in `manylinux_2_28`, its `lrpipe snv` and
 `lrpipe-snv` pass `ci/parity.sh` in a clean environment, as does a run of the fixture on the GPU
 ([BENCHMARKING.md](BENCHMARKING.md#6-the-release-bundle)). Neither the bundle nor the image
-includes Clair3's models. (lrpipe-snv's own 0.1.0 bundle was CPU-only and carried libtorch, MKL and OpenMP.)
+includes Clair3's or DeepVariant's models. (lrpipe-snv's own 0.1.0 bundle was CPU-only and carried libtorch, MKL and OpenMP.)
 
 ## Parity testing
 
@@ -747,21 +861,27 @@ speed checks on the current code, with `tools/bench_run.sh` timing and sampling 
 |---|---|
 | `crates/snv-hts` | indexed BAM/CRAM reading, an htslib-compatible pileup and FASTA access, on pasta |
 | `crates/snv-pileup` | pileup features, candidates and tensors (`hts.rs` holds all `unsafe`) |
-| `crates/snv-infer` | model traits, checkpoint reader, the networks on the CPU (`cpu*`) and CUDA GPUs (`gpu*`, `gpu/kernels.cu`), and the 8-bit convolutions of `--approximate` (`int8.rs`) |
+| `crates/snv-infer` | model traits, readers of the model files, the networks on the CPU (`cpu*`) and CUDA GPUs (`gpu*`, `gpu/kernels.cu`), and the 8-bit convolutions of `--approximate` (`int8.rs`) |
 | `crates/snv-call` | genotype decoding and VCF output |
 | `crates/snv-merge` | `SortVcf` and `MergeVcf`: merging, bgzip, tabix (`hts.rs` holds its `unsafe`) |
 | `crates/snv-select` | `SelectQual`, `SelectHetSnp` and `SelectCandidates` |
 | `crates/snv-phase` | in-process phasing through lrpipe-phase |
 | `crates/snv-fullalign` | full-alignment tensors and haplotagging |
 | `crates/snv-mpileup` | `samtools mpileup` columns and Illumina pileup tensors (`hts.rs` holds its `unsafe`) |
-| `crates/snv-realign` | Illumina realignment (de Bruijn graph, SSW) and full-alignment tensors |
+| `crates/snv-realign` | Illumina realignment (de Bruijn graph) and full-alignment tensors |
+| `crates/snv-ssw` | the Striped Smith-Waterman library, as Clair3 and DeepVariant use it |
+| `crates/snv-deepvariant` | DeepVariant's PacBio calling but for the networks: candidates, phasing, images, genotypes and the files' records |
 | `crates/lrpipe-snv` | the `lrpipe-snv` binary |
 
 ## Acknowledgements
 
 lrpipe-snv is a Rust port of [Clair3](https://github.com/HKU-BAL/Clair3), the variant caller from
 the University of Hong Kong's Department of Computer Science, and runs Clair3's trained models.
+Its `--caller deepvariant` is a port of the PacBio calling of
+[DeepVariant](https://github.com/google/deepvariant), Google's variant caller, and runs
+DeepVariant's trained models.
 lrpipe-snv's own license, BSD 3-Clause like Clair3's, is in [`LICENSE`](LICENSE), Clair3's in
-[`LICENSE-CLAIR3`](LICENSE-CLAIR3), and that of the Striped Smith-Waterman library its realignment
-ports (MIT) in [`LICENSE-SSW`](LICENSE-SSW). lrpipe-snv is not
-affiliated with or endorsed by the Clair3 authors.
+[`LICENSE-CLAIR3`](LICENSE-CLAIR3), DeepVariant's (BSD 3-Clause) in
+[`LICENSE-DEEPVARIANT`](LICENSE-DEEPVARIANT), and that of the Striped Smith-Waterman library that
+both align with (MIT) in [`LICENSE-SSW`](LICENSE-SSW). lrpipe-snv is not affiliated with or
+endorsed by the authors of Clair3 or DeepVariant.

@@ -9,23 +9,33 @@
 //! framework). No C or C++ library is linked. The probabilities agree with the original's libtorch
 //! to about `1e-5` on the CPU and on Metal (`float32` throughout) and, on CUDA, round the same
 //! operands to TF32 as libtorch's cuDNN does.
+//!
+//! DeepVariant's networks for PacBio reads run the same way, from its own files: the small model on
+//! the CPU ([`SmallModel`]), and the one that looks at images of the reads on the CPU
+//! ([`CpuImageModel`]) or a CUDA GPU (`GpuImageModel`).
 
 mod checkpoint;
 mod cpu;
 #[cfg(feature = "gpu")]
 mod gpu;
+mod inception;
 mod int8;
+mod keras;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal;
+mod saved_model;
+mod zip;
 
 use std::path::{Path, PathBuf};
 
 pub use checkpoint::{CheckpointTensor, TensorValues, read_state_dict};
-pub use cpu::{CpuFullAlignmentModel, CpuPileupModel};
+pub use cpu::{CpuFullAlignmentModel, CpuImageModel, CpuPileupModel, SMALL_MODEL_FEATURES, SmallModel};
 #[cfg(feature = "gpu")]
-pub use gpu::{GpuFullAlignmentModel, GpuPileupModel, check_cuda_device, use_nvrtc};
+pub use gpu::{GpuFullAlignmentModel, GpuImageModel, GpuPileupModel, check_cuda_device, use_nvrtc};
+pub use inception::{IMAGE_LEN, IMAGE_SHAPE, ImageBatch};
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use metal::{MetalFullAlignmentModel, MetalPileupModel};
+pub use saved_model::IMAGE_MODEL_FILES;
 
 /// Whether this CPU has the 8-bit instructions `Precision::Mixed` runs the networks with
 /// (AVX-VNNI or AVX-512 VNNI with AVX2 on x86-64, dotprod on aarch64). Without them the networks

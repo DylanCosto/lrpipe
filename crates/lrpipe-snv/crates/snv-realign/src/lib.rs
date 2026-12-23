@@ -11,7 +11,6 @@ mod full_alignment;
 mod pyrandom;
 mod reads;
 mod realigner;
-mod ssw;
 
 use std::path::PathBuf;
 
