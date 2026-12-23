@@ -9,6 +9,9 @@
   all reads instead of at most 15 over each, and blocks end where the reads do not decide. It needs
   `--reference`.
   Output without the option is unchanged.
+- `lrpipe haplotag --write-index` builds the index while it writes the BAM instead of reading the
+  whole file again on one thread afterwards, as does lrpipe-snv for the BAMs it haplotags. The BAM
+  and its index are the same bytes as before.
 - `lrpipe snv --caller deepvariant` calls PacBio HiFi reads as DeepVariant 1.10.0 does, with
   DeepVariant's own networks run in Rust on the CPU or an NVIDIA GPU. `lrpipe run` calls with it
   given `--snv-caller deepvariant` and, in the site configuration's `[snv]`, `deepvariant_model`:

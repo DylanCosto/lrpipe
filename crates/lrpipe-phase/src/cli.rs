@@ -5,6 +5,7 @@ use std::io::Write;
 
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
+use lrpipe_reads::bam_index::Rules;
 
 use crate::compare::{CompareOptions, run_compare};
 use crate::genotype::{GenotypeOptions, load_kmerald_costs, run_genotype};
@@ -771,7 +772,7 @@ pub fn main(args: Vec<OsString>) -> Result<()> {
                 skip_missing_contigs: a.skip_missing_contigs,
                 untag_missing_contigs: a.untag_missing_contigs,
                 list_only: a.list_only,
-                write_index: a.write_index,
+                write_index: a.write_index.then_some(Rules::BaiOrCsi),
                 output_threads: a.output_threads,
                 compression_level: a.compression_level,
                 threads: a.threads,

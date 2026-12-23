@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use crate::alignment::{self, AlignmentFile, Aux, Fetch, Record};
 use anyhow::{Context, Result, anyhow, bail};
+use lrpipe_reads::bam_index;
 
 use crate::compat::pystr::py_int;
 use crate::core::read::{Read, ReadSet};
@@ -73,9 +74,9 @@ pub struct HaplotagOptions {
     pub untag_missing_contigs: bool,
     /// Only the haplotag list is written, no alignments (lrpipe-phase's own option)
     pub list_only: bool,
-    /// The output BAM is indexed (`.bai`, or `.csi` for contigs too long for it), as `samtools
-    /// index` would (lrpipe-phase's own option)
-    pub write_index: bool,
+    /// The output BAM is indexed as `samtools index` would, with the BAMs and indexes these rules
+    /// allow (lrpipe-phase's own option)
+    pub write_index: Option<bam_index::Rules>,
     /// Threads for compressing the output (None: use `threads`)
     pub output_threads: Option<usize>,
     /// Output compression level (None: htslib default)
@@ -373,6 +374,7 @@ fn create_output(
     refs: &[(String, u32)],
     reference: Option<&str>,
     threads: usize,
+    index: Option<bam_index::Rules>,
 ) -> Result<alignment::AlignmentWriter> {
     let header = alignment::Header { text: text.to_string(), refs: refs.to_vec() };
     let level = mode[2..].parse::<u32>().ok();
@@ -392,7 +394,10 @@ fn create_output(
                 .with_context(|| format!("Error while initializing alignment output file at path: {path}"))?,
         )
     };
-    Ok(alignment::AlignmentWriter::Bam(alignment::bam::BamWriter::create(out, &header, level, threads)?))
+    Ok(alignment::AlignmentWriter::Bam(Box::new(match index {
+        Some(rules) => alignment::bam::BamWriter::create_indexed(out, &header, level, threads, rules)?,
+        None => alignment::bam::BamWriter::create(out, &header, level, threads)?,
+    })))
 }
 
 /// pysam `AlignedSegment.set_tag(tag, value)` for integers (or None to delete).
@@ -681,19 +686,6 @@ fn md5_of(path: &str) -> Result<String> {
     use md5::{Digest, Md5};
     let data = std::fs::read(path)?;
     Ok(Md5::digest(&data).iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// Writes `path`'s index beside it: `.bai`, or `.csi` when a contig is too long for a BAI.
-fn write_bam_index(path: &std::path::Path) -> Result<()> {
-    let context = || format!("indexing {}", path.display());
-    match pasta::bam::fs::index(path).with_context(context)? {
-        pasta::bam::Index::Bai(index) => {
-            pasta::bam::bai::fs::write(path.with_added_extension("bai"), &index).with_context(context)
-        }
-        pasta::bam::Index::Csi(index) => {
-            pasta::csi::fs::write(path.with_added_extension("csi"), &index).with_context(context)
-        }
-    }
 }
 
 /// `utils.stdout_is_regular_file`
@@ -1050,11 +1042,11 @@ pub fn run_haplotag(opts: HaplotagOptions) -> Result<()> {
         if opts.haplotag_list.is_none() {
             bail!("--list-only writes only the haplotag list: give --output-haplotag-list");
         }
-        if opts.output.is_some() || opts.write_index {
+        if opts.output.is_some() || opts.write_index.is_some() {
             bail!("--list-only writes no alignments: leave out --output and --write-index");
         }
     }
-    if opts.write_index && !opts.output.as_deref().is_some_and(|o| o.ends_with(".bam")) {
+    if opts.write_index.is_some() && !opts.output.as_deref().is_some_and(|o| o.ends_with(".bam")) {
         bail!("--write-index indexes a BAM output file: give --output FILE.bam");
     }
     if opts.output.is_none() && !opts.list_only && unsafe { libc::isatty(1) } == 1 {
@@ -1234,7 +1226,7 @@ pub fn run_haplotag(opts: HaplotagOptions) -> Result<()> {
             }
         };
         let output_threads = opts.output_threads.unwrap_or(opts.threads);
-        Some(create_output(&out_path, &mode, &text, &refs, out_ref, output_threads)?)
+        Some(create_output(&out_path, &mode, &text, &refs, out_ref, output_threads, opts.write_index)?)
     };
     let mut haplotag_writer: Option<ListWriter> = match &opts.haplotag_list {
         None => None,
@@ -1302,14 +1294,13 @@ pub fn run_haplotag(opts: HaplotagOptions) -> Result<()> {
         log::debug!("Copied unmapped reads in {:.1} s", t.elapsed().as_secs_f64());
     }
     if let Some(writer) = writer {
-        writer.finish()?;
-    }
-    if opts.write_index
-        && let Some(path) = &opts.output
-    {
-        let t = Instant::now();
-        write_bam_index(std::path::Path::new(path))?;
-        log::debug!("Indexed {path} in {:.1} s", t.elapsed().as_secs_f64());
+        let indexer = writer.finish()?;
+        if let (Some(indexer), Some(path)) = (indexer, &opts.output) {
+            indexer
+                .finish()
+                .and_then(|index| bam_index::write_beside(std::path::Path::new(path), &index))
+                .with_context(|| format!("indexing {path}"))?;
+        }
     }
     if let Some(w) = haplotag_writer {
         w.finish().context("error writing the haplotag list")?;

@@ -10,6 +10,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use lrpipe_reads::bam_index::WriteIndexer;
 use pasta::sam::alignment::io::Write as _;
 use pasta::{fasta, sam};
 
@@ -126,7 +127,7 @@ impl AlignmentFile {
 
 /// A BAM or CRAM output file.
 pub enum AlignmentWriter {
-    Bam(BamWriter),
+    Bam(Box<BamWriter>),
     Cram(Box<CramWriter>),
 }
 
@@ -138,10 +139,12 @@ impl AlignmentWriter {
         }
     }
 
-    pub fn finish(self) -> Result<()> {
+    /// Finishes the file; gives the indexer of a BAM that is indexed
+    /// (`BamWriter::create_indexed`).
+    pub fn finish(self) -> Result<Option<WriteIndexer>> {
         match self {
-            AlignmentWriter::Bam(w) => w.finish(),
-            AlignmentWriter::Cram(w) => w.finish(),
+            AlignmentWriter::Bam(w) => w.finish_indexed(),
+            AlignmentWriter::Cram(w) => w.finish().map(|()| None),
         }
     }
 }

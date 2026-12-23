@@ -8,7 +8,7 @@ license = "BSD-3-Clause"
 publish = false
 
 [dependencies]
-snv-hts.workspace = true
+lrpipe-reads.workspace = true
 thiserror.workspace = true
 lrpipe-phase.workspace = true
 
