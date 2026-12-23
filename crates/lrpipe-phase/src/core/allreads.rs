@@ -125,7 +125,13 @@ impl Observation {
 fn read_likelihood(odds: f64, norm: f64, misplaced: f64) -> f64 {
     let odds = odds.abs();
     let ln_cosh = 0.5 * odds + (-odds).exp().ln_1p() - std::f64::consts::LN_2;
-    (misplaced + (1.0 - misplaced) * (norm + ln_cosh).exp()).ln()
+    let placed = norm + ln_cosh;
+    // A read of a thousand variants is likelier than one that says nothing by more than `exp` holds.
+    if placed > 0.0 {
+        placed + (misplaced * (-placed).exp() + (1.0 - misplaced)).ln()
+    } else {
+        (misplaced + (1.0 - misplaced) * placed.exp()).ln()
+    }
 }
 
 /// One block's variants and reads.
@@ -512,6 +518,13 @@ mod tests {
             &[(20, 1, 30), (30, 1, 30), (40, 0, 30)],
         ]);
         assert_eq!(phased(&reads), [Some((0, 0)), Some((1, 0)), Some((1, 0)), Some((0, 0))]);
+    }
+
+    #[test]
+    fn reads_of_thousands_of_variants_have_a_likelihood() {
+        let copies = [0, 1].map(|copy| (0..5000).map(|i| (10 * i, copy, 40)).collect::<Vec<_>>());
+        let reads = read_set(&copies.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        assert_eq!(phased(&reads), vec![Some((0, 0)); 5000]);
     }
 
     #[test]
