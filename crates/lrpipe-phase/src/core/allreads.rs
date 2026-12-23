@@ -48,19 +48,21 @@ impl Default for Settings {
             // From 8 and 20 to 512 and 100 the errors are the same.
             beam: 32,
             margin: 20.0,
-            // One round trusts false calls: 27 switch errors where two make 12 (Hamming distance
-            // 1,264 against 123). A third changes them by one.
+            // One round trusts false calls: 24 switch errors where two make 11 (Hamming distance
+            // 1,244 against 122). A third changes the errors by one.
             rounds: 2,
             // From 0.001 to 0.05 the errors are the same within one. Two reads are as much as one
-            // read of each copy says; half a read gives the same errors within one, eight reads
-            // three more, since they outvote the few reads of a weak link.
+            // read of each copy says; half a read gives the same errors, eight reads five
+            // more, since they outvote the few reads of a weak link.
             site_error: 0.01,
             site_error_reads: 2.0,
             // From 1e-6 to 1e-2 the errors are the same.
             misplaced: 1e-3,
             // A link that is wrong with a probability above 1/4 is not made: a wrong one counts
             // as much as three right ones, since it puts all variants beyond it on the wrong
-            // copy where a block's end only leaves the question open.
+            // copy where a block's end only leaves the question open. (No threshold: 22 switch
+            // errors, Hamming distance 697, N50 490 kb; this one: 11, 122, 458 kb; nine to one: 8,
+            // 43, 424 kb.)
             min_link: 3f64.ln(),
             // Leaving out one variant costs little more than that variant, so that it needs nine
             // to one.
