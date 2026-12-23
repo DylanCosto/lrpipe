@@ -14,6 +14,9 @@ use crate::zip::{le_u32, le_u64, to_usize};
 const INDEX: &str = "variables/variables.index";
 const DATA: &str = "variables/variables.data-00000-of-00001";
 
+/// The files of its directory that a SavedModel's weights are read from.
+pub const IMAGE_MODEL_FILES: [&str; 2] = [INDEX, DATA];
+
 /// The entry that holds what each variable is called.
 const OBJECT_GRAPH: &[u8] = b"_CHECKPOINTABLE_OBJECT_GRAPH";
 

@@ -5,64 +5,29 @@ mod calling;
 mod files;
 #[cfg(feature = "gpu")]
 mod gpu;
+mod model;
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use lrpipe_reads::progress::Progress;
 use lrpipe_reads::{IndexedReads, Reference};
-use serde_json::{Value, json};
 use snv_deepvariant::regions::{CalledContig, Interval, called_contigs, is_excluded};
 use snv_deepvariant::vcf;
 use snv_infer::{InferenceDevice, SmallModel};
 use snv_phase::{PhaseJob, haplotag_output, phase_output};
 
-use crate::contigs::{bed_rows, fai_contigs};
+use crate::contigs::{bed_rows, fai_contigs, is_default_contig};
 use crate::pipeline::{check_files, check_values, clear_previous_run, remove_intermediate};
 use crate::settings::{AmbiguousBases, GenderArg, Platform, RunArgs};
 use calling::{Genome, MainModel};
 use files::{Files, GVCF, PHASED, TO_PHASE, VCF, deliver};
+pub use model::DeepVariantModel;
 
 /// The share of a run that is calling, if the calls are phased after it.
 const CALLING: f64 = 0.85;
-
-/// The file of a model directory that says how it wants to be used.
-const MODEL_SETTINGS: &str = "model.example_info.json";
-
-/// What [`MODEL_SETTINGS`] says of the model this caller is written for.
-fn model_settings() -> Value {
-    json!({
-        "version": "1.10.0",
-        "shape": [100, 147, 10],
-        "channels": [1, 2, 3, 4, 5, 6, 7, 26, 9, 10],
-        "flags_for_calling": {
-            "alt_aligned_pileup": "diff_channels",
-            "call_small_model_examples": true,
-            "keep_supplementary_alignments": true,
-            "max_reads_per_partition": 1500,
-            "min_mapping_quality": 1,
-            "parse_sam_aux_fields": true,
-            "partition_size": 25000,
-            "phase_reads": true,
-            "pileup_image_height": 100,
-            "pileup_image_width": 147,
-            "realign_reads": false,
-            "small_model_indel_gq_threshold": 22,
-            "small_model_snp_gq_threshold": 19,
-            "small_model_vaf_context_window_size": 51,
-            "sort_by_haplotypes": true,
-            "track_ref_reads": true,
-            "trim_reads_for_pileup": true,
-            "vsc_min_indel_fraction_for_small_indels": 0.12,
-            "vsc_min_indel_fraction_for_large_indels": 0.05,
-            "vsc_small_indel_threshold": 1,
-            "vsc_min_fraction_indels": 0.12
-        }
-    })
-}
 
 /// Calls the variants `args` ask for.
 ///
@@ -75,11 +40,10 @@ pub(crate) fn run(args: &RunArgs) -> Result<()> {
     let device = prepare_device(args)?;
     check_files(args)?;
     let bed = check_values(args)?;
-    let small_model = small_model_path(args)?;
-    check_settings(&args.model_path)?;
-    let small = SmallModel::load(&small_model).context("checking --small-model-path")?;
-    let mut main = MainModel::load(&args.model_path, device)
-        .with_context(|| format!("checking --model-path {}", args.model_path.display()))?;
+    let model = DeepVariantModel::find(&args.model_path, args.small_model_path.as_deref(), "--small-model-path")
+        .context("checking --model-path")?;
+    let small = SmallModel::load(model.small()).context("checking --small-model-path")?;
+    let mut main = MainModel::load(model.dir(), device).context("checking --model-path")?;
 
     let reference = Reference::open(&args.reference)?;
     let lens = contig_lens(&args.reference)?;
@@ -189,7 +153,6 @@ fn check_options(args: &RunArgs) -> Result<()> {
         ("--no-phasing-for-fa", args.no_phasing_for_fa),
         ("--haploid-precise", args.haploid_precise),
         ("--haploid-sensitive", args.haploid_sensitive),
-        ("--include-all-ctgs", args.include_all_ctgs),
         ("--disable-c-impl", args.disable_c_impl),
         ("--enable-dwell-time", args.enable_dwell_time),
         ("--approximate", args.approximate),
@@ -230,46 +193,6 @@ fn prepare_device(args: &RunArgs) -> Result<InferenceDevice> {
     Ok(device)
 }
 
-/// `--small-model-path`, or where DeepVariant's image has the small model that goes with the model.
-fn small_model_path(args: &RunArgs) -> Result<PathBuf> {
-    if let Some(path) = &args.small_model_path {
-        return Ok(path.clone());
-    }
-    let model = fs::canonicalize(&args.model_path)
-        .with_context(|| format!("checking --model-path {}", args.model_path.display()))?;
-    let beside = model.file_name().zip(model.parent().and_then(Path::parent));
-    let beside = beside.map(|(name, images)| images.join("smallmodels").join(name).join("model.keras"));
-    beside.filter(|path| path.is_file()).with_context(|| {
-        format!(
-            "the small model that goes with --model-path {} is not where DeepVariant's image has it \
-             (../../smallmodels/NAME/model.keras): give its path as --small-model-path",
-            args.model_path.display()
-        )
-    })
-}
-
-/// Fails unless the model in `dir` is the one this caller is written for: another needs other
-/// images, or candidates chosen in another way.
-fn check_settings(dir: &Path) -> Result<()> {
-    let path = dir.join(MODEL_SETTINGS);
-    let text = fs::read_to_string(&path)
-        .with_context(|| format!("checking --model-path {}: cannot read {}", dir.display(), path.display()))?;
-    let mut found: Value = serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
-    if let Some(flags) = found.get_mut("flags_for_calling").and_then(Value::as_object_mut) {
-        // A path inside DeepVariant's image.
-        flags.remove("trained_small_model_path");
-    }
-    if found != model_settings() {
-        bail!(
-            "--model-path {}: {} does not have the settings of DeepVariant 1.10.0's PacBio model, the one \
-             --caller deepvariant is written for",
-            dir.display(),
-            path.display()
-        );
-    }
-    Ok(())
-}
-
 /// The reference's contigs and their lengths, by its `.fai`.
 fn contig_lens(reference: &Path) -> Result<Vec<(String, u32)>> {
     let contigs = fai_contigs(reference)?.into_iter();
@@ -281,9 +204,10 @@ fn contig_lens(reference: &Path) -> Result<Vec<(String, u32)>> {
         .collect()
 }
 
-/// The contigs to call and what of them, from `--ctg-name`, `--bed-fn` (its rows are `bed`) and the
-/// sample's sex, in the reference's order. `lens` are the reference's contigs and `reads` those of
-/// the reads' header.
+/// The contigs to call and what of them, from `--ctg-name`, `--bed-fn` (its rows are `bed`),
+/// `--include-all-ctgs` and the sample's sex, in the reference's order. `lens` are the reference's
+/// contigs and `reads` those of the reads' header. DeepVariant itself calls what
+/// `--include-all-ctgs` does: a human genome's mitochondrial contig too.
 fn contigs_to_call(
     args: &RunArgs,
     bed: Option<&[(String, i64, i64)]>,
@@ -314,6 +238,14 @@ fn contigs_to_call(
     let reference = lens.iter().map(|(name, len)| (name.as_str(), *len));
     let mut contigs = called_contigs(reference, reads, regions.as_deref())
         .with_context(|| format!("checking --bam {} against --ref", args.bam.display()))?;
+    if regions.is_none() && !args.include_all_ctgs {
+        contigs.retain(|contig| is_default_contig(&contig.name));
+        ensure!(
+            !contigs.is_empty(),
+            "none of the reference's contigs is chr1-22, X or Y, which are called if none are named: name some with \
+             --ctg-name, or call them all with --include-all-ctgs"
+        );
+    }
     contigs.retain(|contig| i64::from(contig.len) >= args.min_contig_size);
     let is = |contig: &CalledContig, names: [&str; 2]| names.contains(&contig.name.as_str());
     match args.gender {
@@ -354,6 +286,8 @@ fn header(args: &RunArgs, lens: &[(String, u32)]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use clap::Parser;
 
     use super::*;
@@ -396,46 +330,6 @@ mod tests {
         assert!(phases_calls(&tagged) && haplotags(&tagged));
     }
 
-    /// An empty directory for a test's files.
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("lrpipe-snv-deepvariant-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("scratch directory");
-        dir
-    }
-
-    #[test]
-    fn a_model_with_other_settings_is_refused() {
-        let dir = scratch("settings");
-        let write = |settings: &Value| fs::write(dir.join(MODEL_SETTINGS), settings.to_string()).expect("written");
-        assert!(check_settings(&dir).expect_err("no file").to_string().contains(MODEL_SETTINGS));
-        let mut settings = model_settings();
-        settings["flags_for_calling"]["trained_small_model_path"] = json!("/opt/smallmodels/pacbio/model.keras");
-        write(&settings);
-        check_settings(&dir).expect("DeepVariant's own, with a path in its image");
-        settings["flags_for_calling"]["pileup_image_height"] = json!(200);
-        write(&settings);
-        assert!(check_settings(&dir).expect_err("another image").to_string().contains("does not have the settings"));
-        fs::remove_dir_all(&dir).expect("removed");
-    }
-
-    #[test]
-    fn the_small_model_is_found_where_the_image_has_it() {
-        let dir = scratch("small-model");
-        let (model, small) = (dir.join("models/pacbio"), dir.join("smallmodels/pacbio"));
-        fs::create_dir_all(&model).expect("created");
-        fs::create_dir_all(&small).expect("created");
-        let mut args = args(&[]);
-        args.model_path = model;
-        assert!(small_model_path(&args).expect_err("none").to_string().contains("--small-model-path"));
-        fs::write(small.join("model.keras"), "").expect("written");
-        let found = small_model_path(&args).expect("beside the model");
-        assert!(found.ends_with("smallmodels/pacbio/model.keras"), "{}", found.display());
-        args.small_model_path = Some("elsewhere.keras".into());
-        assert_eq!(small_model_path(&args).expect("given"), Path::new("elsewhere.keras"));
-        fs::remove_dir_all(&dir).expect("removed");
-    }
-
     #[test]
     fn contigs_follow_the_options() {
         let lens =
@@ -447,9 +341,11 @@ mod tests {
         let names = |contigs: &[CalledContig]| contigs.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(",");
         let interval = |start, end| Interval { start, end };
 
-        assert_eq!(names(&called(&[], None)), "chr1,chrX,chrY,chrM");
-        assert_eq!(names(&called(&["--gender", "female"], None)), "chr1,chrX,chrM");
-        assert_eq!(names(&called(&["--min-contig-size", "1000"], None)), "chr1,chrX,chrY");
+        assert_eq!(names(&called(&[], None)), "chr1,chrX,chrY");
+        assert_eq!(names(&called(&["--gender", "female"], None)), "chr1,chrX");
+        assert_eq!(names(&called(&["--min-contig-size", "30000"], None)), "chr1,chrX");
+        assert_eq!(names(&called(&["--include-all-ctgs"], None)), "chr1,chrX,chrY,chrM");
+        assert_eq!(names(&called(&["--ctg-name", "chrM"], None)), "chrM");
         let some = called(&["--ctg-name", "chrX,chr1,chr9"], None);
         assert_eq!((names(&some).as_str(), &some[1].intervals[..]), ("chr1,chrX", &[interval(0, 50_000)][..]));
 
@@ -461,12 +357,22 @@ mod tests {
         let man = called(&["--gender", "male"], None);
         assert_eq!(man[0].haploid_but, None);
         assert_eq!([&man[1].haploid_but, &man[2].haploid_but], [&Some(Vec::new()); 2], "no PARs were given");
-        let dir = scratch("pars");
-        let pars = dir.join("par.bed");
+        let pars = std::env::temp_dir().join(format!("lrpipe-snv-deepvariant-{}.bed", std::process::id()));
         fs::write(&pars, "chrX\t100\t200\nchrY\t50\t150\n").expect("written");
         let man = called(&["--gender", "male", "--par-regions-bed", pars.to_str().expect("UTF-8")], None);
         assert_eq!(man[1].haploid_but, Some(vec![interval(100, 200)]));
         assert_eq!(man[2].haploid_but, Some(vec![interval(50, 150)]));
-        fs::remove_dir_all(&dir).expect("removed");
+        fs::remove_file(&pars).expect("removed");
+    }
+
+    #[test]
+    fn a_reference_of_other_contigs_needs_them_named() {
+        let lens = ["2L", "2R"].map(|name| (name.to_owned(), 90_000));
+        let reads: HashMap<&str, u32> = lens.iter().map(|(name, len)| (name.as_str(), *len)).collect();
+        let count = |given: &[&str]| contigs_to_call(&args(given), None, &lens, &reads).map(|contigs| contigs.len());
+        let error = count(&[]).expect_err("neither is called by default").to_string();
+        assert!(error.contains("--ctg-name") && error.contains("--include-all-ctgs"), "{error}");
+        assert_eq!(count(&["--include-all-ctgs"]).expect("both"), 2);
+        assert_eq!(count(&["--ctg-name", "2R"]).expect("one"), 1);
     }
 }

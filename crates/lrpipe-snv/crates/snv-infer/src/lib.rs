@@ -31,6 +31,7 @@ pub use gpu::{GpuFullAlignmentModel, GpuImageModel, GpuPileupModel, check_cuda_d
 pub use inception::{IMAGE_LEN, IMAGE_SHAPE};
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use metal::{MetalFullAlignmentModel, MetalPileupModel};
+pub use saved_model::IMAGE_MODEL_FILES;
 
 /// Whether this CPU has the 8-bit instructions `Precision::Mixed` runs the networks with
 /// (AVX-VNNI or AVX-512 VNNI with AVX2 on x86-64, dotprod on aarch64). Without them the networks

@@ -5,8 +5,6 @@
 mod chunk;
 pub mod cli;
 mod contigs;
-
-pub use contigs::is_default_contig;
 mod deepvariant;
 mod genotyping;
 mod gvcf;
@@ -15,3 +13,6 @@ mod pipeline;
 mod python;
 mod rescore;
 mod settings;
+
+pub use contigs::is_default_contig;
+pub use deepvariant::DeepVariantModel;

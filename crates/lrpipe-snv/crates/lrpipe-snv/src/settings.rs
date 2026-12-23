@@ -113,7 +113,8 @@ pub(crate) struct RunArgs {
     #[arg(long = "ref", short = 'f', visible_alias = "ref-fn")]
     pub(crate) reference: PathBuf,
     /// Model directory holding `pileup.pt` and `full_alignment.pt` (`--model_path`); with
-    /// `--caller deepvariant`, DeepVariant's `models/pacbio`, which holds `saved_model.pb`.
+    /// `--caller deepvariant`, DeepVariant's `models/pacbio`, which holds `model.example_info.json`
+    /// and the weights in `variables/`.
     #[arg(long, short = 'm')]
     pub(crate) model_path: PathBuf,
     /// lrpipe-snv only: whose method and networks call the variants.
@@ -207,7 +208,8 @@ pub(crate) struct RunArgs {
     /// Keep reference calls in the final output (`--print_ref_calls`).
     #[arg(long, num_args = 0..=1, default_value = "false", default_missing_value = "true", value_parser = str2bool)]
     pub(crate) print_ref_calls: bool,
-    /// Call every contig of the reference (`--include_all_ctgs`).
+    /// Call every contig of the reference (`--include_all_ctgs`); with `--caller deepvariant`, but
+    /// for the decoys, alternate loci and unplaced contigs of human references, as DeepVariant.
     #[arg(long, num_args = 0..=1, default_value = "false", default_missing_value = "true", value_parser = str2bool)]
     pub(crate) include_all_ctgs: bool,
     /// Phase the final calls with lrpipe-phase (`--use_whatshap_for_final_output_phasing`).
