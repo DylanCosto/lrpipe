@@ -120,6 +120,7 @@ mod tests {
     use super::*;
     use crate::calls::{Filter, Model};
     use crate::gvcf::Confidence;
+    use crate::regions::Ploidy;
 
     fn call(start: u32, len: usize) -> Call {
         Call {
@@ -145,7 +146,7 @@ mod tests {
         let block = |&(start, end): &(u32, u32)| Block {
             interval: Interval { start, end },
             min_depth: 30,
-            confidence: Confidence::of(30, 30),
+            confidence: Confidence::of(30, 30, Ploidy::Diploid),
         };
         Partition {
             contig,

@@ -8,7 +8,7 @@ use snv_deepvariant::alleles::{AlleleSet, Candidate};
 use snv_deepvariant::assemble::{Assembler, Partition, Record};
 use snv_deepvariant::calls::{Answer, Call, Model};
 use snv_deepvariant::phasing::AllelePhases;
-use snv_deepvariant::regions::PARTITION_SIZE;
+use snv_deepvariant::regions::{PARTITION_SIZE, Ploidy};
 use snv_deepvariant::vcf::{Contig, FileKind, Records};
 
 /// The first base of the first partition.
@@ -68,9 +68,9 @@ fn calls_are_deepvariants() {
     };
     let mut assembler = Assembler::default();
     for ((sites, reads), number) in sites.into_iter().zip(reads).zip(1..) {
-        let calls = sites
-            .into_values()
-            .map(|(candidate, phases, mut answers)| Call::new(&candidate, Some(&phases), &mut answers));
+        let calls = sites.into_values().map(|(candidate, phases, mut answers)| {
+            Call::new(&candidate, Ploidy::Diploid, Some(&phases), &mut answers)
+        });
         let partition = Partition {
             contig: 0,
             end: START + number * PARTITION_SIZE,

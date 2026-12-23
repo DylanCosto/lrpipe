@@ -5,6 +5,7 @@
 use crate::alleles::{AlleleSet, Candidate};
 use crate::math::{bounded_log10, bounded_phred};
 use crate::phasing::AllelePhases;
+use crate::regions::Ploidy;
 
 /// The quality one of several alternate alleles needs to be kept (`--multi_allelic_qual_filter`).
 const MIN_QUALITY: f64 = 1.0;
@@ -152,21 +153,24 @@ pub struct Call {
 }
 
 impl Call {
-    /// Calls `candidate` from the `answers` about every one of its sets of alleles
-    /// ([`AlleleSet::all`]), in any order. `phases` tell how its alleles lie on the haplotypes, if
-    /// the partition was phased.
+    /// Calls `candidate`, which the genome has `ploidy` copies of, from the `answers` about every
+    /// one of its sets of alleles ([`AlleleSet::all`]), in any order. `phases` tell how its alleles
+    /// lie on the haplotypes, if the partition was phased.
     ///
     /// # Panics
     ///
     /// If there are no answers.
     #[must_use]
-    pub fn new(candidate: &Candidate, phases: Option<&AllelePhases>, answers: &mut [Answer]) -> Self {
+    pub fn new(candidate: &Candidate, ploidy: Ploidy, phases: Option<&AllelePhases>, answers: &mut [Answer]) -> Self {
         answers.sort_unstable_by_key(|answer| answer.set);
         let kept = kept_alleles(candidate.alternates.len(), answers);
-        let probabilities = match &*answers {
+        let mut probabilities = match &*answers {
             [only] => only.probabilities.to_vec(),
             answers => fused(&kept, answers),
         };
+        if ploidy == Ploidy::Haploid {
+            rule_out_heterozygotes(kept.len(), &mut probabilities);
+        }
         let (best, genotype) = genotypes(kept.len()).enumerate().fold((0, [0; 2]), |best, (i, genotype)| {
             if probabilities[i] > probabilities[best.0] { (i, genotype) } else { best }
         });
@@ -255,6 +259,20 @@ fn fused(kept: &[u8], answers: &[Answer]) -> Vec<f64> {
     products
 }
 
+/// Gives the genotypes with two different alleles, of `alternates` alternate ones, no probability,
+/// and the others what they had.
+fn rule_out_heterozygotes(alternates: usize, probabilities: &mut [f64]) {
+    for (p, [first, second]) in probabilities.iter_mut().zip(genotypes(alternates)) {
+        if first != second {
+            *p = 0.0;
+        }
+    }
+    let sum: f64 = probabilities.iter().sum();
+    if sum > 0.0 {
+        probabilities.iter_mut().for_each(|p| *p /= sum);
+    }
+}
+
 /// The alleles of `genotype` in the order of the haplotypes, if each is on its own.
 fn in_phase(genotype: [u8; 2], phases: &AllelePhases) -> Option<[u8; 2]> {
     // The phases are of all the candidate's alleles, those that were not kept too: DeepVariant
@@ -304,6 +322,16 @@ mod tests {
         assert_eq!(alleles(&["CACA", "CA"]), 1);
         assert_eq!(alleles(&["A", "C"]), 0);
         assert_eq!(alleles(&["ATT", "AT", "GTT"]), 1);
+    }
+
+    #[test]
+    fn a_single_copy_has_one_allele() {
+        let mut probabilities = [0.125, 0.5, 0.125, 0.0, 0.125, 0.125];
+        rule_out_heterozygotes(2, &mut probabilities);
+        assert_eq!(probabilities, [1.0 / 3.0, 0.0, 1.0 / 3.0, 0.0, 0.0, 1.0 / 3.0]);
+        let mut heterozygous = [0.0, 1.0, 0.0];
+        rule_out_heterozygotes(1, &mut heterozygous);
+        assert_eq!(heterozygous, [0.0; 3]);
     }
 
     #[test]

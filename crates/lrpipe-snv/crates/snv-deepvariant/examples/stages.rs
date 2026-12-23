@@ -1,7 +1,9 @@
 //! Writes what each stage of calling finds as text, for comparison with what DeepVariant's own
 //! stages find (`dump_stages.py`).
 //!
-//! usage: stages READS REFERENCE SMALL_MODEL CONTIG START END OUTPUT_PREFIX
+//! usage: stages READS REFERENCE SMALL_MODEL CONTIG START END OUTPUT_PREFIX [DIPLOID_FROM]
+//!
+//! With DIPLOID_FROM the genome has one copy of the contig's bases before that one.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -77,7 +79,7 @@ fn support(out: &mut impl Write, n: usize, reads: &PartitionReads<'_>, c: &Candi
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let [_, reads_path, reference_path, small_model, contig, start, end, prefix] = &args[..] else {
+    let [_, reads_path, reference_path, small_model, contig, start, end, prefix, diploid_from @ ..] = &args[..] else {
         return Err("usage: stages READS REFERENCE SMALL_MODEL CONTIG START END OUTPUT_PREFIX".into());
     };
     let small_model = SmallModel::load(Path::new(small_model))?;
@@ -94,7 +96,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (mut reads_out, mut counts_out, mut gvcf_out) = (open("reads")?, open("counts")?, open("gvcf")?);
     let (mut candidates_out, mut support_out) = (open("candidates")?, open("support")?);
     let (mut phases_out, mut small_out, mut images_out) = (open("phases")?, open("small")?, open("images")?);
-    let called = CalledContig { name: contig.clone(), len: bases.len() as u32, intervals: vec![interval] };
+    let len = bases.len() as u32;
+    let haploid_but = match diploid_from {
+        [] => None,
+        [from, ..] => Some(vec![Interval { start: from.parse()?, end: len }]),
+    };
+    let called = CalledContig { name: contig.clone(), len, intervals: vec![interval], haploid_but };
     let mut counts = AlleleCounts::default();
     for (partition, n) in called.partitions().zip(1..) {
         let reads = all.of_partition(partition);
@@ -180,7 +187,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         let mut blocks = Vec::new();
         let within = counts.depths().skip((partition.start - padded.start) as usize).take(partition.len());
-        gvcf::blocks(partition.start, within, &bases, &mut blocks);
+        gvcf::blocks(partition.start, within, &bases, &mut blocks, |position| called.ploidy(position));
         for block in blocks {
             let confidence = block.confidence;
             writeln!(

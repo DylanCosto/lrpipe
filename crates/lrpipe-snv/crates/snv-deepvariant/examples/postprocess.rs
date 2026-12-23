@@ -1,7 +1,10 @@
 //! Turns DeepVariant's own network outputs, gVCF blocks and read phases into VCF and gVCF
 //! records, for comparison with what its `postprocess_variants` makes of them.
 //!
-//! usage: postprocess REFERENCE BED FLATTENED_DIR READ_PHASES_PREFIX SHARDS OUTPUT_PREFIX
+//! usage: postprocess REFERENCE BED FLATTENED_DIR READ_PHASES_PREFIX SHARDS OUTPUT_PREFIX [DIPLOID_BED]
+//!
+//! With DIPLOID_BED the genome has one copy of each contig, except in that file's regions
+//! (`--haploid_contigs` and `--par_regions_bed`).
 //!
 //! FLATTENED_DIR has each shard's records as text (`flatten.py`): `small.NNNNN.tsv` and
 //! `main.NNNNN.tsv` with the networks' outputs and `gvcf.NNNNN.tsv` with the blocks.
@@ -20,7 +23,7 @@ use snv_deepvariant::calls::{Answer, Call, Model};
 use snv_deepvariant::gvcf::{Block, Confidence};
 use snv_deepvariant::phase_sets::ReadPhases;
 use snv_deepvariant::phasing::AllelePhases;
-use snv_deepvariant::regions::{CalledContig, Interval, called_contigs};
+use snv_deepvariant::regions::{CalledContig, Interval, Ploidy, called_contigs};
 use snv_deepvariant::vcf::{Contig, FileKind, Records};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -30,6 +33,16 @@ type Site = (Candidate, Option<AllelePhases>, Vec<Answer>);
 
 fn numbers<T: FromStr<Err: Error + 'static>>(list: &str) -> Result<Vec<T>> {
     Ok(list.split(',').map(str::parse).collect::<std::result::Result<_, _>>()?)
+}
+
+/// The regions of a BED file.
+fn read_bed(path: &str) -> Result<Vec<(String, Interval)>> {
+    let mut regions = Vec::new();
+    for line in fs::read_to_string(path)?.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        regions.push((fields[0].to_owned(), Interval { start: fields[1].parse()?, end: fields[2].parse()? }));
+    }
+    Ok(regions)
 }
 
 /// The partitions of all contigs, in order, with the number of the first of each contig.
@@ -45,7 +58,7 @@ fn partitions(contigs: &[CalledContig]) -> (Vec<(usize, Interval)>, HashMap<&str
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let [_, reference, bed, flattened, phases, shards, output] = &args[..] else {
+    let [_, reference, bed, flattened, phases, shards, output, diploid @ ..] = &args[..] else {
         return Err("usage: postprocess REFERENCE BED FLATTENED_DIR READ_PHASES_PREFIX SHARDS OUTPUT_PREFIX".into());
     };
     let shards: usize = shards.parse()?;
@@ -56,12 +69,15 @@ fn main() -> Result<()> {
         let mut fields = line.split('\t');
         lens.push((fields.next().ok_or("no name")?, fields.next().ok_or("no length")?.parse()?));
     }
-    let mut regions = Vec::new();
-    for line in fs::read_to_string(bed)?.lines() {
-        let fields: Vec<&str> = line.split('\t').collect();
-        regions.push((fields[0].to_owned(), Interval { start: fields[1].parse()?, end: fields[2].parse()? }));
+    let regions = read_bed(bed)?;
+    let mut contigs = called_contigs(lens.iter().copied(), &lens.iter().copied().collect(), Some(&regions))?;
+    if let [bed] = diploid {
+        let diploid = read_bed(bed)?;
+        for contig in &mut contigs {
+            let its = diploid.iter().filter(|(name, _)| *name == contig.name);
+            contig.haploid_but = Some(its.map(|&(_, interval)| interval).collect());
+        }
     }
-    let contigs = called_contigs(lens.iter().copied(), &lens.iter().copied().collect(), Some(&regions));
     let (intervals, first) = partitions(&contigs);
     let within = |contig: &str, start: u32| {
         let at = first[contig];
@@ -72,7 +88,10 @@ fn main() -> Result<()> {
     let mut blocks: Vec<Vec<Block>> = vec![Vec::new(); intervals.len()];
     let mut reads: Vec<Option<Vec<(u64, u8)>>> = vec![None; intervals.len()];
     let confidences: HashMap<[u64; 3], &Confidence> = (0..=100)
-        .flat_map(|depth| (0..=depth).map(move |reference| Confidence::of(reference, depth)))
+        .flat_map(|depth| (0..=depth).map(move |reference| (reference, depth)))
+        .flat_map(|(reference, depth)| {
+            [Ploidy::Haploid, Ploidy::Diploid].map(|ploidy| Confidence::of(reference, depth, ploidy))
+        })
         .map(|confidence| (confidence.likelihoods.map(f64::to_bits), confidence))
         .collect();
     for shard in 0..shards {
@@ -150,7 +169,9 @@ fn main() -> Result<()> {
         blocks.sort_by_key(|block| block.interval.start);
         let calls = sites
             .iter_mut()
-            .map(|(candidate, phases, answers)| Call::new(candidate, phases.as_ref(), answers))
+            .map(|(candidate, phases, answers)| {
+                Call::new(candidate, contigs[contig].ploidy(candidate.start), phases.as_ref(), answers)
+            })
             .collect();
         let reads: Option<ReadPhases> = reads.map(|reads| reads.into_iter().collect());
         assembler.push(Partition { contig, end: interval.end, calls, blocks, reads }, &mut give);

@@ -36,6 +36,15 @@ impl Interval {
     }
 }
 
+/// How many copies of a base a genome has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ploidy {
+    /// One, as of most of a man's X and Y chromosomes: no genotype there has two alleles.
+    Haploid,
+    /// Two.
+    Diploid,
+}
+
 /// Contigs of the human references DeepVariant leaves out (decoys, alternate loci, unplaced contigs
 /// and the like), one name per line.
 const EXCLUDED_CONTIGS: &str = include_str!("excluded_contigs.txt");
@@ -49,6 +58,9 @@ pub struct CalledContig {
     pub len: u32,
     /// What is called of it: ascending, neither overlapping nor touching.
     pub intervals: Vec<Interval>,
+    /// For a contig the genome has one copy of, the stretches it has two of all the same: the
+    /// pseudoautosomal regions of a man's X and Y chromosomes.
+    pub haploid_but: Option<Vec<Interval>>,
 }
 
 impl CalledContig {
@@ -60,22 +72,62 @@ impl CalledContig {
                 .map(|start| Interval { start, end: interval.end.min(start + PARTITION_SIZE) })
         })
     }
+
+    /// The copies of the base at `position`.
+    #[must_use]
+    pub fn ploidy(&self, position: u32) -> Ploidy {
+        match &self.haploid_but {
+            Some(diploid) if !diploid.iter().any(|d| (d.start..d.end).contains(&position)) => Ploidy::Haploid,
+            _ => Ploidy::Diploid,
+        }
+    }
+}
+
+/// The share of the reference's bases that have to be in contigs the reads' header names too.
+const MIN_SHARED: f64 = 0.9;
+
+/// The reads were aligned to another reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "only {shared} of the reference's {reference} bases are in contigs that the reads' header names with the same length"
+)]
+pub struct ReferenceMismatch {
+    /// The bases of the reference, without the contigs DeepVariant leaves out.
+    pub reference: u64,
+    /// Those in contigs both have.
+    pub shared: u64,
+}
+
+/// Whether DeepVariant leaves out the contig called `name` wherever it is asked to call.
+#[must_use]
+pub fn is_excluded(name: &str) -> bool {
+    EXCLUDED_CONTIGS.lines().any(|excluded| excluded == name)
 }
 
 /// The contigs to call: those of the `reference` that the reads' header names too (with the same
 /// length), without the ones DeepVariant leaves out, cut to `regions` if there are any.
 ///
 /// `regions` name a contig and a stretch of it; one that names no called contig adds nothing.
-#[must_use]
+///
+/// # Errors
+///
+/// If too little of the reference is in contigs the two share.
 pub fn called_contigs<'a>(
     reference: impl IntoIterator<Item = (&'a str, u32)>,
     reads: &HashMap<&str, u32>,
     regions: Option<&[(String, Interval)]>,
-) -> Vec<CalledContig> {
+) -> Result<Vec<CalledContig>, ReferenceMismatch> {
     let excluded: HashSet<&str> = EXCLUDED_CONTIGS.lines().collect();
-    reference
+    let mut contigs: Vec<(&str, u32)> = reference.into_iter().filter(|(name, _)| !excluded.contains(name)).collect();
+    let bases = |contigs: &[(&str, u32)]| contigs.iter().map(|&(_, len)| u64::from(len)).sum::<u64>();
+    let whole = bases(&contigs);
+    contigs.retain(|(name, len)| reads.get(name) == Some(len));
+    let shared = bases(&contigs);
+    if contigs.is_empty() || (shared as f64) < MIN_SHARED * whole as f64 {
+        return Err(ReferenceMismatch { reference: whole, shared });
+    }
+    let contigs = contigs
         .into_iter()
-        .filter(|(name, len)| !excluded.contains(name) && reads.get(name) == Some(len))
         .map(|(name, len)| {
             let mut intervals = match regions {
                 None => vec![Interval { start: 0, end: len }],
@@ -87,10 +139,11 @@ pub fn called_contigs<'a>(
                     .collect(),
             };
             merge(&mut intervals);
-            CalledContig { name: name.to_owned(), len, intervals }
+            CalledContig { name: name.to_owned(), len, intervals, haploid_but: None }
         })
         .filter(|contig| !contig.intervals.is_empty())
-        .collect()
+        .collect();
+    Ok(contigs)
 }
 
 /// Sorts `intervals` and joins those that overlap or touch.
@@ -124,12 +177,33 @@ mod tests {
             ("chr1".to_owned(), interval(15, 18)),
             ("chr9".to_owned(), interval(0, 9)),
         ];
-        let reference = [("chr1", 100_000), ("chr2", 60_000), ("chr3", 6), ("chrEBV", 9)];
-        let called = called_contigs(reference, &reads, Some(&regions));
+        let reference = [("chr1", 100_000), ("chr2", 60_000), ("chr3", 6), ("chrEBV", 900_000)];
+        let called = called_contigs(reference, &reads, Some(&regions)).expect("the same reference");
         assert_eq!(called.len(), 2, "chr3's length differs");
         assert_eq!(called[0].intervals, [interval(5, 20)]);
         assert_eq!(called[1].partitions().collect::<Vec<_>>(), [interval(30_000, 55_000), interval(55_000, 60_000)]);
-        assert_eq!(called_contigs(reference, &reads, None).len(), 2, "and nothing is called of the excluded ones");
+        let called = called_contigs(reference, &reads, None).expect("the same reference");
+        assert_eq!(called.len(), 2, "nothing is called of the excluded ones");
+    }
+
+    #[test]
+    fn reads_of_another_reference_are_refused() {
+        let reads = HashMap::from([("chr1", 80), ("chr2", 10)]);
+        assert!(called_contigs([("chr1", 80), ("chr2", 10), ("chr3", 10)], &reads, None).is_ok());
+        let mismatch = called_contigs([("chr1", 80), ("chr2", 11), ("chr3", 10)], &reads, None);
+        assert_eq!(mismatch, Err(ReferenceMismatch { reference: 101, shared: 80 }));
+    }
+
+    #[test]
+    fn a_haploid_contig_is_diploid_where_said() {
+        let contigs = called_contigs([("chrX", 100)], &HashMap::from([("chrX", 100)]), None);
+        let mut contig = contigs.expect("the same reference").remove(0);
+        assert_eq!(contig.ploidy(50), Ploidy::Diploid);
+        contig.haploid_but = Some(vec![interval(0, 10), interval(90, 100)]);
+        assert_eq!([9, 10, 89, 90].map(|position| contig.ploidy(position)), {
+            use Ploidy::{Diploid, Haploid};
+            [Diploid, Haploid, Haploid, Diploid]
+        });
     }
 
     #[test]
