@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `lrpipe phase --accuracy` phases PacBio HiFi reads more accurately than WhatsHap does: a read is
+  compared with the haplotypes of neighbouring variants together instead of with one variant at a
+  time, its alleles have a quality, sites with two alternative alleles are phased too (`1|2`), and
+  supplementary alignments and those of mapping quality 5 to 19 are used. It needs `--reference`.
+  Output without the option is unchanged.
 - `lrpipe snv --caller deepvariant` calls PacBio HiFi reads as DeepVariant 1.10.0 does, with
   DeepVariant's own networks run in Rust on the CPU or an NVIDIA GPU. `lrpipe run` calls with it
   given `--snv-caller deepvariant` and, in the site configuration's `[snv]`, `deepvariant_model`:

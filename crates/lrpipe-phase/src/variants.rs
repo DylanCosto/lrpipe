@@ -16,7 +16,7 @@ use crate::bam::{BamReader, FetchError};
 use crate::compat::pystr::py_int;
 use crate::core::genotype::Genotype;
 use crate::core::read::{Read, ReadSet, ReadVariant};
-use crate::local::{AlignedBases, CalledSite, LocalSettings, Loci, Workspace};
+use crate::local::{AlignedBases, CalledSite, Loci, Workspace};
 use crate::vcf::{VariantTable, VcfVariant};
 
 pub enum ReadSetError {
@@ -313,9 +313,8 @@ impl ReadSetReader {
         numeric_sample_id: i32,
         reference: &[u8],
         sites: &[CalledSite],
-        settings: LocalSettings,
     ) -> Result<ReadSet, ReadSetError> {
-        let loci = Loci::new(reference, sites, settings);
+        let loci = Loci::new(reference, sites);
         let alleles = AlleleChoice::LocalHaplotypes(&loci);
         self.read_impl(chromosome, variants, sample, numeric_sample_id, Some(reference), &[(0, None)], alleles)
     }
@@ -466,14 +465,13 @@ pub fn called_sites(table: &VariantTable, sample: &str, targets: &[VcfVariant]) 
         while next_target.next_if(|(_, t)| t.position < variant.position).is_some() {}
         let target = next_target.next_if(|(_, t)| t.position == variant.position).map(|(i, _)| i);
         let mut alleles: Vec<u32> = genotype.as_vector().into_iter().filter(|&a| a != 0).collect();
-        if genotype.is_none() && std::env::var("LH_MISSING").is_ok() {
+        if genotype.is_none() {
             alleles = (1..=variant.alternative_alleles.len() as u32).collect();
         }
         alleles.sort_unstable();
         alleles.dedup();
         if !alleles.is_empty() {
-            let homozygous = genotype.is_homozygous();
-            sites.push(CalledSite { variant: variant.clone(), alleles, homozygous, target });
+            sites.push(CalledSite { variant: variant.clone(), alleles, target });
         }
     }
     sites
@@ -637,7 +635,13 @@ fn loci_alleles(loci: &Loci, aln: &Aln) -> Result<Vec<(usize, usize, i32)>> {
     if aln.seq.is_empty() {
         bail!("Read {} has no sequence", qname(aln.rec));
     }
-    let bases = AlignedBases { start: aln.rec.pos(), cigar: &aln.cigar, seq: &aln.seq, qual: aln.rec.qual() };
+    let bases = AlignedBases {
+        start: aln.rec.pos(),
+        cigar: &aln.cigar,
+        seq: &aln.seq,
+        qual: aln.rec.qual(),
+        mapq: aln.rec.mapq(),
+    };
     Ok(WORKSPACE.with_borrow_mut(|workspace| loci.alleles(&bases, workspace)))
 }
 

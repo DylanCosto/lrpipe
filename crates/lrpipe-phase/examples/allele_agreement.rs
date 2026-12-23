@@ -15,7 +15,6 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use lrpipe_phase::bam::BamReader;
 use lrpipe_phase::core::read::ReadSet;
-use lrpipe_phase::local::LocalSettings;
 use lrpipe_phase::phase::ReferenceCache;
 use lrpipe_phase::variants::{ReadSetError, ReadSetReader, called_sites, with_two_alleles};
 use lrpipe_phase::vcf::{VariantTable, VcfReader, VcfVariant};
@@ -35,6 +34,8 @@ fn table(path: &str, chromosome: &str, mav: bool) -> Result<VariantTable> {
 struct Votes {
     reads: [u32; 2],
     weight: [u64; 2],
+    /// Bits by which the qualities, taken as probabilities, tell the haplotype, for either answer
+    bits: [f64; 2],
 }
 
 fn kind(variant: &VcfVariant, distance: i32, reference: &[u8]) -> String {
@@ -156,8 +157,7 @@ fn main() -> Result<()> {
     let start = std::time::Instant::now();
     let reads: Result<ReadSet, ReadSetError> = if way == "local" {
         let sites = called_sites(&called, &sample, &phasable.variants);
-        let settings = LocalSettings::from_env();
-        reader.read_by_local_haplotypes(chromosome, &phasable.variants, None, 0, reference, &sites, settings)
+        reader.read_by_local_haplotypes(chromosome, &phasable.variants, None, 0, reference, &sites)
     } else {
         reader.read(chromosome, &phasable.variants, None, 0, Some(reference))
     };
@@ -179,6 +179,9 @@ fn main() -> Result<()> {
             let against = usize::from((v.allele ^ haplotype) != expected.map_or(0, |(_, a)| *a));
             variants[i].reads[against] += 1;
             variants[i].weight[against] += u64::from(v.quality);
+            let odds = 10f64.powf(f64::from(v.quality) / 10.0);
+            variants[i].bits[against] += 1.0 - (1.0 + 1.0 / odds).log2();
+            variants[i].bits[1 - against] += 1.0 - (1.0 + odds).log2();
             observations.push((i, against, v.quality, expected.is_some()));
         }
     }
@@ -203,7 +206,7 @@ fn main() -> Result<()> {
         if let Some(out) = &mut out {
             writeln!(
                 out,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}",
                 v.position + 1,
                 v.reference_allele,
                 v.alternative_alleles.join(","),
@@ -212,7 +215,8 @@ fn main() -> Result<()> {
                 votes.reads[f],
                 votes.reads[1 - f],
                 w,
-                l
+                l,
+                votes.bits[f]
             )?;
         }
     }

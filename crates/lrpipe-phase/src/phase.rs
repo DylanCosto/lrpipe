@@ -13,7 +13,6 @@ use crate::core::read::ReadSet;
 use crate::core::{dp, hapchat, heuristic};
 use crate::fasta::Fasta;
 use crate::graph::ComponentFinder;
-use crate::local::LocalSettings;
 use crate::memory::{self, ChromosomeUsage, FinishOnDrop, MemoryScheduler};
 use crate::merge::ReadMerger;
 use crate::pedigree::{
@@ -584,7 +583,7 @@ impl Worker {
             &shared.bam_paths,
             opts.reference.as_deref(),
             opts.mapping_quality,
-            opts.use_supplementary,
+            opts.use_supplementary || opts.accuracy,
             opts.supplementary_distance_threshold,
             shared.decompression_threads,
         )?;
@@ -635,10 +634,8 @@ impl Worker {
         let mut readset = self.timers.time("read_bam", || match (called, reference) {
             (Some(called), Some(reference)) => {
                 let sites = called_sites(called, sample, variants);
-                let settings = LocalSettings::from_env();
-                let reads = readset_reader.read_by_local_haplotypes(
-                    chromosome, variants, bam_sample, numeric_id, reference, &sites, settings,
-                );
+                let reads = readset_reader
+                    .read_by_local_haplotypes(chromosome, variants, bam_sample, numeric_id, reference, &sites);
                 reads_or_error(reads, readset_reader, chromosome, bam_sample)
             }
             _ => read_alignments(readset_reader, chromosome, variants, bam_sample, numeric_id, reference, None),
