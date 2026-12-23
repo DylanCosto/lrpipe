@@ -531,6 +531,10 @@ struct PhaseArgs {
     /// --max-memory (output is identical for any value)
     #[arg(short = 't', long, default_value_t = 1)]
     threads: usize,
+    /// Phase as accurately as possible instead of as WhatsHap does: reads are compared with the haplotypes of
+    /// neighbouring variants together, and multi-ALT sites are phased too
+    #[arg(long)]
+    accuracy: bool,
     /// Memory in MB the phasing algorithm may use to keep backtrace tables instead of recomputing them
     /// (output is identical for any value)
     #[arg(long = "dp-memory", value_name = "MB", default_value_t = 1024)]
@@ -774,6 +778,9 @@ pub fn main(args: Vec<OsString>) -> Result<()> {
             if a.reference.is_some() && a.no_reference {
                 bail!("Options --reference and --no-reference cannot be used together");
             }
+            if a.accuracy && a.reference.is_none() {
+                bail!("Option --accuracy needs a reference (--reference).");
+            }
             if a.phase_input_files.is_empty() && a.ped.is_none() {
                 bail!("Not providing any PHASEINPUT files only allowed in --ped mode.");
             }
@@ -858,6 +865,7 @@ pub fn main(args: Vec<OsString>) -> Result<()> {
                 include_homozygous: a.include_homozygous,
                 default_gq: a.default_gq,
                 gl_regularizer: a.gl_regularizer,
+                accuracy: a.accuracy,
                 gtchange_list_filename: a.gtchange_list_filename,
             })
         }

@@ -115,6 +115,7 @@ impl PhaseCall {
             default_gq: 30,
             gl_regularizer: None,
             gtchange_list_filename: None,
+            accuracy: false,
         };
         Ok(run_phase(options)?)
     }

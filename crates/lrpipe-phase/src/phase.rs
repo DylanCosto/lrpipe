@@ -13,6 +13,7 @@ use crate::core::read::ReadSet;
 use crate::core::{dp, hapchat, heuristic};
 use crate::fasta::Fasta;
 use crate::graph::ComponentFinder;
+use crate::local::LocalSettings;
 use crate::memory::{self, ChromosomeUsage, FinishOnDrop, MemoryScheduler};
 use crate::merge::ReadMerger;
 use crate::pedigree::{
@@ -20,7 +21,7 @@ use crate::pedigree::{
     recombination_cost_map, uniform_recombination_map,
 };
 use crate::readselect::readselection;
-use crate::variants::{ReadSetError, ReadSetReader};
+use crate::variants::{ReadSetError, ReadSetReader, called_sites, with_two_alleles};
 use crate::vcf::{GenotypeChange, PhaseTag, PhasedVcfWriter, VariantTable, VcfReader};
 
 /// Threads decompressing each BAM input file (each reader decompresses up
@@ -81,6 +82,8 @@ pub struct PhaseOptions {
     pub default_gq: i32,
     pub gl_regularizer: Option<f64>,
     pub gtchange_list_filename: Option<String>,
+    /// `--accuracy`: not WhatsHap's output but the most accurate phasing
+    pub accuracy: bool,
 }
 
 /// `NumericSampleIds`: ids are assigned in order of first use.
@@ -607,6 +610,7 @@ impl Worker {
         chromosome: &str,
         variants: &[crate::vcf::VcfVariant],
         sample: &str,
+        called: Option<&VariantTable>,
     ) -> Result<(ReadSet, HashSet<i32>)> {
         let opts = &shared.opts;
         let (reference, copies) = match self.fasta.as_mut() {
@@ -628,8 +632,16 @@ impl Worker {
             Some(s) => shared.ids.id(s),
         };
         let readset_reader = &mut self.readset_reader;
-        let mut readset = self.timers.time("read_bam", || {
-            read_alignments(readset_reader, chromosome, variants, bam_sample, numeric_id, reference, None)
+        let mut readset = self.timers.time("read_bam", || match (called, reference) {
+            (Some(called), Some(reference)) => {
+                let sites = called_sites(called, sample, variants);
+                let settings = LocalSettings::from_env();
+                let reads = readset_reader.read_by_local_haplotypes(
+                    chromosome, variants, bam_sample, numeric_id, reference, &sites, settings,
+                );
+                reads_or_error(reads, readset_reader, chromosome, bam_sample)
+            }
+            _ => read_alignments(readset_reader, chromosome, variants, bam_sample, numeric_id, reference, None),
         })?;
         let sample_id = shared.ids.id(sample);
         let vcf_source_ids = add_phased_blocks_and_sort(
@@ -662,6 +674,16 @@ pub(crate) fn read_alignments(
         Some(g) => readset_reader.read_restricted(chromosome, variants, bam_sample, numeric_id, reference, g),
         None => readset_reader.read(chromosome, variants, bam_sample, numeric_id, reference),
     };
+    reads_or_error(result, readset_reader, chromosome, bam_sample)
+}
+
+/// The reads, none if the sample is not in the files, or an error.
+fn reads_or_error(
+    result: Result<ReadSet, ReadSetError>,
+    readset_reader: &ReadSetReader,
+    chromosome: &str,
+    bam_sample: Option<&str>,
+) -> Result<ReadSet> {
     match result {
         Ok(rs) => Ok(rs),
         Err(ReadSetError::SampleNotFound) => {
@@ -723,8 +745,14 @@ struct ChromResult {
     recombination_lists: Vec<String>,
 }
 
-fn phase_chromosome(shared: &Shared, worker: &mut Worker, variant_table: VariantTable) -> Result<ChromResult> {
+fn phase_chromosome(shared: &Shared, worker: &mut Worker, mut variant_table: VariantTable) -> Result<ChromResult> {
     let opts = &shared.opts;
+    // All calls, which reads are compared with, and those to phase
+    let called = opts.accuracy.then(|| variant_table.clone());
+    let allele_numbers = opts.accuracy.then(|| {
+        let phase_multi_alt = opts.reference.is_some() && !opts.distrust_genotypes && opts.samples.len() < 2;
+        with_two_alleles(&mut variant_table, phase_multi_alt)
+    });
     let ids = &shared.ids;
     let chromosome = variant_table.chromosome.clone();
     let mut superreads: Vec<(String, ReadSet)> = Vec::new();
@@ -746,7 +774,8 @@ fn phase_chromosome(shared: &Shared, worker: &mut Worker, variant_table: Variant
             find_phaseable_variants(family, opts.include_homozygous, trios, &variant_table)?;
         let mut readsets: Vec<ReadSet> = Vec::new();
         for sample in family {
-            let (readset, vcf_source_ids) = worker.read(shared, &chromosome, &phasable.variants, sample)?;
+            let (readset, vcf_source_ids) =
+                worker.read(shared, &chromosome, &phasable.variants, sample, called.as_ref())?;
             let keep: Vec<usize> = (0..readset.len()).filter(|&i| readset.get(i).len() >= 2).collect();
             let readset = readset.into_subset(keep);
             log::info!("Kept {} reads that cover at least two variants each", readset.len());
@@ -892,6 +921,10 @@ fn phase_chromosome(shared: &Shared, worker: &mut Worker, variant_table: Variant
             if sr.get(0).sample_id != ids.id(sample) || sr.get(1).sample_id != ids.id(sample) {
                 bail!("The super reads of sample {sample} belong to another sample");
             }
+            let sr = match &allele_numbers {
+                Some(numbers) => numbers.restore(&sr)?,
+                None => sr,
+            };
             superreads.push((sample.clone(), sr));
             components.insert(sample.clone(), overall_components.clone());
         }
@@ -1033,9 +1066,11 @@ pub fn run_phase(opts: PhaseOptions) -> Result<()> {
         );
     }
     let vcf_writer =
-        PhasedVcfWriter::new(&opts.variant_file, opts.command_line.as_deref(), &opts.output, opts.tag, opts.only_snvs)?;
-    let mut vcf_reader =
-        VcfReader::open(&opts.variant_file, opts.only_snvs)?.with_genotype_likelihoods(opts.distrust_genotypes);
+        PhasedVcfWriter::new(&opts.variant_file, opts.command_line.as_deref(), &opts.output, opts.tag, opts.only_snvs)?
+            .with_mav(opts.accuracy);
+    let mut vcf_reader = VcfReader::open(&opts.variant_file, opts.only_snvs)?
+        .with_genotype_likelihoods(opts.distrust_genotypes)
+        .with_mav(opts.accuracy);
     if opts.ignore_read_groups && opts.samples.is_empty() && vcf_reader.samples.len() > 1 {
         bail!("When using --ignore-read-groups on a VCF with multiple samples, --sample must also be used.");
     }
