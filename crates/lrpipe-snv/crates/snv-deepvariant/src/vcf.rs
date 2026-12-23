@@ -56,6 +56,8 @@ pub struct Contig<'a> {
 pub enum FileKind {
     /// Variants only.
     Vcf,
+    /// Variants only, without how DeepVariant phased them: for a phaser to read.
+    Unphased,
     /// Every position.
     Gvcf,
 }
@@ -78,6 +80,11 @@ impl Records {
 
     /// Adds a call.
     pub fn push_call(&mut self, contig: Contig<'_>, call: &Call, kind: FileKind) {
+        let (mut genotype, mut phased, mut phase_set) = (call.genotype, call.phased, call.phase_set);
+        if kind == FileKind::Unphased {
+            genotype.sort_unstable();
+            (phased, phase_set) = (false, None);
+        }
         let begin = self.text.len();
         let out = &mut self.text;
         out.extend_from_slice(contig.name.as_bytes());
@@ -96,7 +103,7 @@ impl Records {
         out.push(b'\t');
         out.extend_from_slice(call.filter.as_str().as_bytes());
         out.extend_from_slice(b"\t.\tGT:GQ:DP:AD:VAF:");
-        if call.phase_set.is_some() {
+        if phase_set.is_some() {
             out.extend_from_slice(b"PS:");
         }
         out.extend_from_slice(b"MID:PL\t");
@@ -104,9 +111,9 @@ impl Records {
         if call.filter == Filter::NoCall {
             out.extend_from_slice(b"./.");
         } else {
-            push_number(out, call.genotype[0].into());
-            out.push(if call.phased { b'|' } else { b'/' });
-            push_number(out, call.genotype[1].into());
+            push_number(out, genotype[0].into());
+            out.push(if phased { b'|' } else { b'/' });
+            push_number(out, genotype[1].into());
         }
         out.push(b':');
         push_number(out, call.genotype_quality.into());
@@ -123,7 +130,7 @@ impl Records {
             out.extend_from_slice(b",0");
         }
         out.push(b':');
-        if let Some(phase_set) = call.phase_set {
+        if let Some(phase_set) = phase_set {
             push_number(out, phase_set);
             out.push(b':');
         }
@@ -246,6 +253,7 @@ fn push_likelihoods(out: &mut Vec<u8>, log10: &[f64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calls::Model;
 
     fn text(push: impl Fn(&mut Vec<u8>)) -> String {
         let mut out = Vec::new();
@@ -271,6 +279,51 @@ mod tests {
         let tenths = |quality| text(|out| push_tenths(out, quality));
         assert_eq!([0.0, 0.04, 0.05, 8.649_999, 30.0, 99.030_9].map(tenths), ["0", "0", "0.1", "8.6", "30", "99"]);
         assert_eq!(text(|out| push_likelihoods(out, &[-5.27, -0.001, -8.0])), "52,0,79");
+    }
+
+    #[test]
+    fn each_file_has_its_own_of_a_call() {
+        let call = Call {
+            start: 101_337,
+            reference: b"T".to_vec(),
+            alternates: vec![b"C".to_vec()],
+            genotype: [1, 0],
+            phased: true,
+            phase_set: Some(101_338),
+            genotype_quality: 43,
+            quality: 43.1,
+            filter: Filter::Pass,
+            depth: 61,
+            allele_depths: vec![33, 28],
+            likelihoods: vec![-4.35, 0.0, -5.55],
+            model: Model::Small,
+            in_phased_partition: true,
+            starts_block: false,
+        };
+        let line = |kind| {
+            let mut records = Records::default();
+            records.push_call(Contig { id: 19, name: "chr20" }, &call, kind);
+            let [span] = records.spans[..] else { panic!("{} records", records.spans.len()) };
+            assert_eq!((span.rid, span.pos, span.rlen), (19, 101_337, 1));
+            assert_eq!(span.len as usize, records.text.len());
+            String::from_utf8(records.text).expect("ASCII")
+        };
+        // The first two are DeepVariant's own of the public sample HG002.
+        assert_eq!(
+            line(FileKind::Vcf),
+            "chr20\t101338\t.\tT\tC\t43.1\tPASS\t.\tGT:GQ:DP:AD:VAF:PS:MID:PL\t\
+             1|0:43:61:33,28:0.459016:101338:small_model:43,0,55\n"
+        );
+        assert_eq!(
+            line(FileKind::Gvcf),
+            "chr20\t101338\t.\tT\tC,<*>\t43.1\tPASS\t.\tGT:GQ:DP:AD:VAF:PS:MID:PL\t\
+             1|0:43:61:33,28,0:0.459016,0:101338:small_model:43,0,55,990,990,990\n"
+        );
+        assert_eq!(
+            line(FileKind::Unphased),
+            "chr20\t101338\t.\tT\tC\t43.1\tPASS\t.\tGT:GQ:DP:AD:VAF:MID:PL\t\
+             0/1:43:61:33,28:0.459016:small_model:43,0,55\n"
+        );
     }
 
     #[test]

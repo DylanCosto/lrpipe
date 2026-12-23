@@ -133,7 +133,8 @@ pub(crate) struct RunArgs {
     /// Sequencing platform (`--platform`).
     #[arg(long, short = 'p', value_enum, default_value = "ont")]
     pub(crate) platform: Platform,
-    /// Order ties in the native ONT and HiFi pileup and full-alignment stages.
+    /// Order ties in the native ONT and HiFi pileup and full-alignment stages. With `--caller
+    /// deepvariant` they always keep the file's order, as in DeepVariant.
     #[arg(long, value_enum, default_value = "canonical")]
     pub(crate) read_order: ReadOrder,
     /// How ambiguous (IUPAC) reference bases are written, unless `--keep-iupac-bases` keeps them.

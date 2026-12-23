@@ -16,7 +16,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use lrpipe_reads::progress::Progress;
 use lrpipe_reads::{IndexedReads, Reference};
 use rayon::prelude::*;
 use snv_deepvariant::alleles::{AlleleCounts, AlleleSet, Candidate};
@@ -56,6 +55,9 @@ const STACK: usize = 16 << 20;
 
 /// How long a thread that is too far ahead waits before it looks again for others' work.
 const LOOK_AGAIN: Duration = Duration::from_millis(1);
+
+/// Is told how much of the calling is done, and what goes on.
+pub(super) type Report<'a> = dyn Fn(f64, &str) + Sync + 'a;
 
 /// DeepVariant's main network, where it runs.
 pub(super) enum MainModel {
@@ -566,7 +568,7 @@ fn write(
     called: Receiver<Called>,
     mut files: Files,
     summary: &Summary,
-    progress: &Progress,
+    report: &Report<'_>,
 ) -> Result<()> {
     let mut waiting: BTreeMap<usize, Vec<Draft>> = BTreeMap::new();
     let mut written = 0;
@@ -593,7 +595,7 @@ fn write(
             turns.wrote_one();
             clock.lap(Step::Writing);
             let share = written as f64 / turns.chunks as f64;
-            progress.report(share, &format!("calling: {written} of {} chunks", turns.chunks));
+            report(share, &format!("calling: {written} of {} chunks", turns.chunks));
         }
     }
     // Without the chunks of a thread that failed the files are left as they are, incomplete.
@@ -612,7 +614,8 @@ impl Genome<'_> {
     }
 }
 
-/// Calls `genome` on `threads` threads, besides the GPU's and the one that writes `files`.
+/// Calls `genome` on `threads` threads, besides the GPU's and the one that writes `files`, and
+/// tells `report` how far it is.
 ///
 /// # Errors
 ///
@@ -623,7 +626,7 @@ pub(super) fn call(
     main: &mut MainModel,
     files: Files,
     threads: usize,
-    progress: &Progress,
+    report: &Report<'_>,
 ) -> Result<Summary> {
     let chunks = &chunks(genome.contigs)[..];
     let turns = &Turns::new(chunks.len(), AHEAD * threads);
@@ -632,12 +635,11 @@ pub(super) fn call(
     let summary = Summary::default();
     let blocks = files.has_blocks();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(STACK).build()?;
-    progress.mark(0.0, &format!("calling: 0 of {} chunks", chunks.len()));
+    report(0.0, &format!("calling: 0 of {} chunks", chunks.len()));
     let results: Vec<Result<()>> = std::thread::scope(|scope| {
         let summary = &summary;
         let (called, to_write) = mpsc::channel();
-        let writer =
-            scope.spawn(move || turns.work(|| write(genome, bases, turns, to_write, files, summary, progress)));
+        let writer = scope.spawn(move || turns.work(|| write(genome, bases, turns, to_write, files, summary, report)));
         let (scorer, gpu) = match main {
             MainModel::Cpu(model) => (Scorer::Here(model), None),
             #[cfg(feature = "gpu")]
@@ -661,4 +663,69 @@ pub(super) fn call(
     let (stopped, failed): (Vec<_>, Vec<_>) =
         results.into_iter().filter_map(Result::err).partition(anyhow::Error::is::<Stopped>);
     failed.into_iter().chain(stopped).next().map_or(Ok(summary), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contig(intervals: &[(u32, u32)]) -> CalledContig {
+        let intervals = intervals.iter().map(|&(start, end)| Interval { start, end }).collect();
+        CalledContig { name: String::new(), len: 90_000_000, intervals, haploid_but: None }
+    }
+
+    #[test]
+    fn a_chunk_has_neighbours_of_one_contig() {
+        let contigs = [contig(&[(0, 1_010_000), (1_020_000, 1_030_000), (1_060_000, 1_060_001)]), contig(&[(5, 9)])];
+        let chunks = chunks(&contigs);
+        let shape: Vec<_> = chunks
+            .iter()
+            .map(|chunk| {
+                let (first, last) = (chunk.partitions[0], chunk.partitions[chunk.partitions.len() - 1]);
+                (chunk.contig, first.start, last.end, chunk.partitions.len())
+            })
+            .collect();
+        let expected = [
+            (0, 0, 500_000, 20),
+            (0, 500_000, 1_000_000, 20),
+            (0, 1_000_000, 1_030_000, 2),
+            (0, 1_060_000, 1_060_001, 1),
+            (1, 5, 9, 1),
+        ];
+        assert_eq!(shape, expected);
+        let partitions: usize = contigs.iter().map(|contig| contig.partitions().count()).sum();
+        assert_eq!(chunks.iter().map(|chunk| chunk.partitions.len()).sum::<usize>(), partitions);
+    }
+
+    #[test]
+    fn pieces_have_enough_images_and_split_no_site() {
+        let unsure = |images: &[usize]| -> Vec<Unsure> {
+            let set = AlleleSet::all(1).next().expect("one allele");
+            images.iter().enumerate().map(|(site, &n)| Unsure { site, sets: vec![set; n] }).collect()
+        };
+        let sizes = |images: &[usize]| -> Vec<usize> { pieces(&unsure(images)).iter().map(|p| p.len()).collect() };
+        assert!(sizes(&[]).is_empty());
+        assert_eq!(sizes(&[1, 3]), [2]);
+        assert_eq!(sizes(&[1; 130]), [64, 64, 2]);
+        assert_eq!(sizes(&[60, 3, 6, 64, 1]), [3, 1, 1]);
+    }
+
+    #[test]
+    fn chunks_are_handed_out_in_order_until_a_thread_fails() {
+        let turns = Turns::new(5, 2);
+        assert_eq!([turns.take(), turns.take()], [Some(0), Some(1)]);
+        turns.wrote_one();
+        assert_eq!(turns.take(), Some(2));
+        turns.work(|| Ok(())).expect("nothing failed");
+        turns.wrote_one();
+        assert_eq!(turns.take(), Some(3));
+        turns.work::<()>(|| Err(anyhow!("this one"))).expect_err("failed");
+        assert_eq!(turns.take(), None);
+    }
+
+    #[test]
+    fn the_last_chunk_ends_the_work() {
+        let turns = Turns::new(1, 9);
+        assert_eq!([turns.take(), turns.take(), turns.take()], [Some(0), None, None]);
+    }
 }

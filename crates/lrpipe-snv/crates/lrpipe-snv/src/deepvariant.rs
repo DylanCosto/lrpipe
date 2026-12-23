@@ -11,19 +11,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use lrpipe_reads::progress::Progress;
 use lrpipe_reads::{IndexedReads, Reference};
 use serde_json::{Value, json};
 use snv_deepvariant::regions::{CalledContig, Interval, called_contigs, is_excluded};
 use snv_deepvariant::vcf;
 use snv_infer::{InferenceDevice, SmallModel};
+use snv_phase::{PhaseJob, haplotag_output, phase_output};
 
 use crate::contigs::{bed_rows, fai_contigs};
 use crate::pipeline::{check_files, check_values, clear_previous_run, remove_intermediate};
-use crate::settings::{GenderArg, Platform, RunArgs};
+use crate::settings::{AmbiguousBases, GenderArg, Platform, RunArgs};
 use calling::{Genome, MainModel};
-use files::Files;
+use files::{Files, GVCF, PHASED, TO_PHASE, VCF, deliver};
+
+/// The share of a run that is calling, if the calls are phased after it.
+const CALLING: f64 = 0.85;
 
 /// The file of a model directory that says how it wants to be used.
 const MODEL_SETTINGS: &str = "model.example_info.json";
@@ -102,11 +106,54 @@ pub(crate) fn run(args: &RunArgs) -> Result<()> {
     let files = Files::create(args, &tmp, &header, threads)?;
     let ids = names.iter().map(|name| lens.iter().position(|(n, _)| n == name).map_or(0, |i| i as i32)).collect();
     let genome = Genome { reads: &args.bam, reference: &reference, contigs: &contigs, ids };
-    let summary = calling::call(&genome, &small, &mut main, files, threads, &progress)?;
+    let calling = if phases_calls(args) { CALLING } else { 1.0 };
+    let report = |share: f64, what: &str| progress.report(calling * share, what);
+    let summary = calling::call(&genome, &small, &mut main, files, threads, &report)?;
     log::info!("{summary}");
+    deliver(VCF, &tmp, &args.output)?;
+    if args.gvcf.on() {
+        deliver(GVCF, &tmp, &args.output)?;
+    }
     log::info!("{} variants in {} ({:.1?})", summary.variants(), args.output.display(), started.elapsed());
+    if phases_calls(args) {
+        progress.mark(calling, "phasing the calls");
+        phase(args, &tmp, threads)?;
+        log::info!("phased calls in {} ({:.1?})", args.output.join(PHASED).display(), started.elapsed());
+    }
     remove_intermediate(args, &tmp)?;
     progress.report(1.0, "done");
+    Ok(())
+}
+
+/// Whether the calls are to be phased once more, along whole contigs.
+fn phases_calls(args: &RunArgs) -> bool {
+    args.enable_phasing || args.use_whatshap_for_final_output_phasing || haplotags(args)
+}
+
+/// Whether the reads are to be tagged with the haplotypes of those phased calls.
+fn haplotags(args: &RunArgs) -> bool {
+    args.use_whatshap_for_final_output_haplotagging
+}
+
+/// Phases the calls that were written for it, as after Clair3's calling. DeepVariant itself phases
+/// within its partitions, and joins these where reads span them.
+fn phase(args: &RunArgs, tmp: &Path, threads: usize) -> Result<()> {
+    let phased = tmp.join(PHASED);
+    phase_output(&PhaseJob {
+        variants: &tmp.join(TO_PHASE),
+        alignments: &args.bam,
+        reference: &args.reference,
+        contig: "the calls",
+        output: &phased,
+        threads,
+    })?;
+    ensure!(snv_merge::tabix_index(&phased)?, "could not index {}", phased.display());
+    deliver(PHASED, tmp, &args.output)?;
+    if haplotags(args) {
+        let bam = args.output.join("phased_output.bam");
+        haplotag_output(&args.output.join(PHASED), &args.bam, &args.reference, &bam, threads)?;
+        log::info!("reads with haplotypes in {}", bam.display());
+    }
     Ok(())
 }
 
@@ -120,7 +167,10 @@ fn check_options(args: &RunArgs) -> Result<()> {
     }
     let clair3s = [
         ("--vcf-fn", args.vcf_fn.is_some()),
+        ("--ambiguous-bases n", args.ambiguous_bases != AmbiguousBases::Vcf),
         ("--qual", args.qual != 2),
+        ("--chunk-num", args.chunk_num != 0),
+        ("--chunk-size", args.chunk_size != 5_000_000),
         ("--snp-min-af", args.snp_min_af != 0.0),
         ("--indel-min-af", args.indel_min_af != 0.0),
         ("--var-pct-full", args.var_pct_full != 0.0),
@@ -147,7 +197,8 @@ fn check_options(args: &RunArgs) -> Result<()> {
         ("--longphase-for-phasing", args.longphase_for_phasing),
         ("--use-longphase-for-final-output-phasing", args.use_longphase_for_final_output_phasing),
     ];
-    let given: Vec<&str> = clair3s.iter().filter(|(_, given)| *given).map(|&(option, _)| option).collect();
+    let given: Vec<&str> =
+        clair3s.into_iter().chain(args.gvcf.changed()).filter(|(_, given)| *given).map(|(option, _)| option).collect();
     if !given.is_empty() {
         bail!("{} only apply to --caller clair3, not to --caller deepvariant", given.join(", "));
     }
@@ -299,4 +350,123 @@ fn header(args: &RunArgs, lens: &[(String, u32)]) -> String {
         command.join(" ")
     );
     vcf::header(&meta, lens.iter().map(|(name, len)| (name.as_str(), *len)), &args.sample_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Debug, Parser)]
+    struct Cli {
+        #[command(flatten)]
+        run: RunArgs,
+    }
+
+    /// The arguments of a run with `--caller deepvariant` and those `given`.
+    fn args(given: &[&str]) -> RunArgs {
+        let line =
+            ["lrpipe-snv", "-b", "in.bam", "-f", "ref.fa", "-m", "model", "-o", "out", "--caller", "deepvariant"];
+        Cli::try_parse_from(line.iter().chain(given)).expect("parses").run
+    }
+
+    #[test]
+    fn what_this_caller_does_not_do_is_refused() {
+        let hifi = |given: &[&str]| check_options(&args(&[&["-p", "hifi"], given].concat()));
+        hifi(&[]).expect("nothing is asked for");
+        hifi(&["--gvcf", "--print-ref-calls", "--gender", "male", "--enable-phasing", "--read-order", "input"])
+            .expect("all of this is done");
+        let refused = |given: &[&str]| hifi(given).expect_err("not done").to_string();
+        assert_eq!(
+            refused(&["--qual", "5", "--approximate", "--gq-bin-size", "3"]),
+            "--qual, --approximate, --gq-bin-size only apply to --caller clair3, not to --caller deepvariant"
+        );
+        assert!(refused(&["--vcf-fn", "sites.vcf"]).starts_with("--vcf-fn only apply"));
+        let ont = check_options(&args(&["-p", "ont"])).expect_err("other reads").to_string();
+        assert!(ont.contains("--platform hifi") && ont.contains("--caller clair3"), "{ont}");
+    }
+
+    #[test]
+    fn calls_are_phased_again_when_that_or_tagged_reads_are_wanted() {
+        assert!(!phases_calls(&args(&[])));
+        assert!(phases_calls(&args(&["--enable-phasing"])) && !haplotags(&args(&["--enable-phasing"])));
+        assert!(phases_calls(&args(&["--use-whatshap-for-final-output-phasing"])));
+        let tagged = args(&["--use-whatshap-for-final-output-haplotagging"]);
+        assert!(phases_calls(&tagged) && haplotags(&tagged));
+    }
+
+    /// An empty directory for a test's files.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lrpipe-snv-deepvariant-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    #[test]
+    fn a_model_with_other_settings_is_refused() {
+        let dir = scratch("settings");
+        let write = |settings: &Value| fs::write(dir.join(MODEL_SETTINGS), settings.to_string()).expect("written");
+        assert!(check_settings(&dir).expect_err("no file").to_string().contains(MODEL_SETTINGS));
+        let mut settings = model_settings();
+        settings["flags_for_calling"]["trained_small_model_path"] = json!("/opt/smallmodels/pacbio/model.keras");
+        write(&settings);
+        check_settings(&dir).expect("DeepVariant's own, with a path in its image");
+        settings["flags_for_calling"]["pileup_image_height"] = json!(200);
+        write(&settings);
+        assert!(check_settings(&dir).expect_err("another image").to_string().contains("does not have the settings"));
+        fs::remove_dir_all(&dir).expect("removed");
+    }
+
+    #[test]
+    fn the_small_model_is_found_where_the_image_has_it() {
+        let dir = scratch("small-model");
+        let (model, small) = (dir.join("models/pacbio"), dir.join("smallmodels/pacbio"));
+        fs::create_dir_all(&model).expect("created");
+        fs::create_dir_all(&small).expect("created");
+        let mut args = args(&[]);
+        args.model_path = model;
+        assert!(small_model_path(&args).expect_err("none").to_string().contains("--small-model-path"));
+        fs::write(small.join("model.keras"), "").expect("written");
+        let found = small_model_path(&args).expect("beside the model");
+        assert!(found.ends_with("smallmodels/pacbio/model.keras"), "{}", found.display());
+        args.small_model_path = Some("elsewhere.keras".into());
+        assert_eq!(small_model_path(&args).expect("given"), Path::new("elsewhere.keras"));
+        fs::remove_dir_all(&dir).expect("removed");
+    }
+
+    #[test]
+    fn contigs_follow_the_options() {
+        let lens =
+            [("chr1", 90_000), ("chrX", 50_000), ("chrY", 20_000), ("chrM", 900)].map(|(n, l)| (n.to_owned(), l));
+        let reads: HashMap<&str, u32> = lens.iter().map(|(name, len)| (name.as_str(), *len)).collect();
+        let called = |given: &[&str], bed: Option<&[(String, i64, i64)]>| {
+            contigs_to_call(&args(given), bed, &lens, &reads).expect("contigs")
+        };
+        let names = |contigs: &[CalledContig]| contigs.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(",");
+        let interval = |start, end| Interval { start, end };
+
+        assert_eq!(names(&called(&[], None)), "chr1,chrX,chrY,chrM");
+        assert_eq!(names(&called(&["--gender", "female"], None)), "chr1,chrX,chrM");
+        assert_eq!(names(&called(&["--min-contig-size", "1000"], None)), "chr1,chrX,chrY");
+        let some = called(&["--ctg-name", "chrX,chr1,chr9"], None);
+        assert_eq!((names(&some).as_str(), &some[1].intervals[..]), ("chr1,chrX", &[interval(0, 50_000)][..]));
+
+        let bed = [("chrX", 10, 60_000), ("chr1", 5, 9)].map(|(name, start, end)| (name.to_owned(), start, end));
+        let both = called(&[], Some(&bed));
+        assert_eq!((names(&both).as_str(), &both[1].intervals[..]), ("chr1,chrX", &[interval(10, 50_000)][..]));
+        assert_eq!(names(&called(&["--ctg-name", "chrX"], Some(&bed))), "chrX");
+
+        let man = called(&["--gender", "male"], None);
+        assert_eq!(man[0].haploid_but, None);
+        assert_eq!([&man[1].haploid_but, &man[2].haploid_but], [&Some(Vec::new()); 2], "no PARs were given");
+        let dir = scratch("pars");
+        let pars = dir.join("par.bed");
+        fs::write(&pars, "chrX\t100\t200\nchrY\t50\t150\n").expect("written");
+        let man = called(&["--gender", "male", "--par-regions-bed", pars.to_str().expect("UTF-8")], None);
+        assert_eq!(man[1].haploid_but, Some(vec![interval(100, 200)]));
+        assert_eq!(man[2].haploid_but, Some(vec![interval(50, 150)]));
+        fs::remove_dir_all(&dir).expect("removed");
+    }
 }
