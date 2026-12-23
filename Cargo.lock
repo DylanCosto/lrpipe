@@ -2351,6 +2351,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "snv-deepvariant"
+version = "0.3.1"
+dependencies = [
+ "lrpipe-reads",
+ "pasta",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "snv-fullalign"
 version = "0.3.1"
 dependencies = [

@@ -47,6 +47,7 @@ lrpipe-snv = { path = "crates/lrpipe-snv/crates/lrpipe-snv", default-features = 
 # allocates with.
 lrpipe-phase = { path = "crates/lrpipe-phase", default-features = false }
 snv-call = { path = "crates/lrpipe-snv/crates/snv-call" }
+snv-deepvariant = { path = "crates/lrpipe-snv/crates/snv-deepvariant" }
 snv-fullalign = { path = "crates/lrpipe-snv/crates/snv-fullalign" }
 snv-hts = { path = "crates/lrpipe-snv/crates/snv-hts" }
 snv-infer = { path = "crates/lrpipe-snv/crates/snv-infer", default-features = false }
