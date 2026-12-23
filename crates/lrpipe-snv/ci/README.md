@@ -4,7 +4,11 @@ lrpipe's `tools/check.sh` is the check to pass before pushing, run on this machi
 too, where the GPU and parity checks skip for want of a GPU and model. For lrpipe-snv it runs:
 
 1. `cargo clippy -D warnings` with and without the `gpu` feature (`--no-default-features`).
-2. `cargo test --release`, and `snv-infer`'s tests without the `gpu` feature. The GPU tests run
+2. `cargo test --release`, and `snv-infer`'s tests without the `gpu` feature. With
+   `SNV_DEEPVARIANT_MODEL` set to DeepVariant 1.10.0's `models/pacbio`, the tests call the fixture
+   below with `--caller deepvariant` too, and hold the VCF and gVCF to DeepVariant's own
+   (`expected/deepvariant.vcf.gz` and `.gvcf.gz`, by `tools/make_deepvariant_fixture.sh`): the same
+   records, with QUAL, GQ and PL within a last digit or two. The GPU tests run
    when the CUDA driver, a GPU and NVRTC are found: NVRTC (`libnvrtc.so.12`) is linked from
    `$NVRTC_ENV/lib` into a directory of its own on `LD_LIBRARY_PATH`, so the rest of that env does
    not shadow other libraries. Where it finds NVRTC and a GPU it sets `SNV_REQUIRE_GPU`, so the
@@ -37,7 +41,9 @@ overlap chr20:30,200,000-30,240,000, as a BAM and a CRAM, and a chr20 that is GR
 are GRCh38's). The BAM's `@PG` lines are removed. `tools/make_ci_fixture.sh` rebuilds it and the
 expected VCFs. `window.bed` is a 20 kb window of it, and `expected/window/merge_output.vcf`
 Clair3 2.0.3's calls with `--bed_fn window.bed` (run by hand), which `lrpipe run --regions`'s
-test (`lrpipe/tests/run.rs`) holds lrpipe-snv's PASS calls to.
+test (`lrpipe/tests/run.rs`) holds lrpipe-snv's PASS calls to. `deepvariant.bed` are the 55 kb of it
+that DeepVariant's calls are of; its model for PacBio reads is not meant for these, but what it
+makes of them is there to be compared with.
 
 Check the terms of the reads' source before making the repository public.
 
