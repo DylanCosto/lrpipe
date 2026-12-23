@@ -8,6 +8,7 @@ license = "BSD-3-Clause"
 publish = false
 
 [dependencies]
+lrpipe-reads.workspace = true
 pasta.workspace = true
 thiserror.workspace = true
 

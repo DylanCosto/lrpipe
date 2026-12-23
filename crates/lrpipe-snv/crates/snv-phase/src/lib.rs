@@ -257,5 +257,5 @@ fn haplotag(
         command_line,
     })
     .map_err(|e| failed(e.into()))?;
-    snv_hts::index_bam(output).map_err(|e| failed(e.into()))
+    snv_hts::index_bam(output, threads).map_err(|e| failed(e.into()))
 }

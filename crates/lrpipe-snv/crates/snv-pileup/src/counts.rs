@@ -910,7 +910,7 @@ mod tests {
             }
             writer.try_finish().expect("BAM end");
         }
-        snv_hts::index_bam(&path).expect("BAM index");
+        snv_hts::index_bam(&path, 1).expect("BAM index");
         let mut check = bam::io::reader::Builder.build_from_path(&path).expect("BAM reads back");
         check.read_header().expect("BAM header");
         assert_eq!(check.records().count(), reads.len());
