@@ -17,7 +17,7 @@ use snv_phase::PhaseJob;
 use snv_pileup::{AlignmentFile, ChunkRegion, Fasta, POSITIONS, TENSOR_LEN, candidate_tensors};
 
 #[derive(Debug, Parser)]
-#[command(version, propagate_version = true, about)]
+#[command(version = lrpipe_reads::version(), propagate_version = true, about)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

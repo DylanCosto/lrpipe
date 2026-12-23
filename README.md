@@ -177,6 +177,9 @@ cargo build --release --no-default-features   # CPU only
 cargo build --release --features metal        # with Apple GPU support (macOS)
 ```
 
+`LRPIPE_BUILD_LABEL=LABEL` before the command gives a build a label that tells it from the release
+of the same version: `lrpipe --version` and the manifests of its runs say `0.3.1+LABEL`.
+
 ## License
 
 MIT ([LICENSE](LICENSE)), except lrpipe-snv, which is BSD-3-Clause like Clair3, the tool it ports.

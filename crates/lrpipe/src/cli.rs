@@ -48,7 +48,7 @@ macro_rules! say {
 
 #[derive(Debug, Parser)]
 #[command(
-    version,
+    version = lrpipe_reads::version(),
     propagate_version = true,
     about = "Long-read calling: the pipeline on a sample, and each of its tools",
     after_help = "Tools (each takes its own tool's options; `lrpipe <TOOL> --help` lists them):
@@ -879,7 +879,7 @@ fn run(args: &RunArgs, name: &str, command: Vec<String>) -> Result<()> {
             let mut earlier = manifest::earlier_stages(&layout.manifest());
             let stages = [align];
             let mut manifest = Manifest {
-                lrpipe: env!("CARGO_PKG_VERSION").into(),
+                lrpipe: lrpipe_reads::version().into(),
                 command: command.clone(),
                 output: layout.root().to_path_buf(),
                 memory_budget_gib: round(memory_gib),
@@ -1062,7 +1062,7 @@ fn run(args: &RunArgs, name: &str, command: Vec<String>) -> Result<()> {
             make_cnv_metadata(mdr, &site.reference, name)?;
         }
         let manifest = Manifest {
-            lrpipe: env!("CARGO_PKG_VERSION").into(),
+            lrpipe: lrpipe_reads::version().into(),
             command: command.clone(),
             output: layout.root().to_path_buf(),
             memory_budget_gib: round(memory_gib),

@@ -11,7 +11,7 @@
 //! several contigs, without reading the rest. [`haplotags`] reads the haplotypes a haplotag list
 //! assigns reads, for tagging them as `haplotag` would without writing the alignments again.
 //! [`regions`] reads a BED file of regions that a tool is restricted to. [`progress`] reports how
-//! far a tool has got to `lrpipe run`'s display.
+//! far a tool has got to `lrpipe run`'s display. [`version`] is what the programs call themselves.
 
 pub mod haplotags;
 pub mod par;
@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use pasta::bam;
@@ -33,6 +33,17 @@ use pasta::fasta;
 use pasta::sam;
 
 pub use pasta::cram::io::reader::{Fields, MdNm, Tags};
+
+/// The version of lrpipe and its tools, followed by the build's own label if it was compiled with
+/// `LRPIPE_BUILD_LABEL` set, which tells it from the release of that version: `0.3.1+LABEL`.
+#[must_use]
+pub fn version() -> &'static str {
+    static VERSION: LazyLock<String> = LazyLock::new(|| match option_env!("LRPIPE_BUILD_LABEL") {
+        None | Some("") => env!("CARGO_PKG_VERSION").to_owned(),
+        Some(label) => format!("{}+{label}", env!("CARGO_PKG_VERSION")),
+    });
+    &VERSION
+}
 
 /// Returns an uppercase VCF reference base. IUPAC ambiguity codes other than `N` use the first
 /// possible nucleotide in alphabetical order, as defined by the VCF specification.

@@ -277,7 +277,7 @@ fn header(args: &RunArgs, lens: &[(String, u32)]) -> String {
     let meta = format!(
         "##source=lrpipe-snv {}, calling as DeepVariant 1.10.0 does with its PacBio model\n##reference={}\n\
          ##cmdline={}\n",
-        env!("CARGO_PKG_VERSION"),
+        lrpipe_reads::version(),
         args.reference.display(),
         command.join(" ")
     );

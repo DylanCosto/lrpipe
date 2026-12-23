@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A build made with `LRPIPE_BUILD_LABEL` set has that label after its version: `lrpipe --version`,
+  `lrpipe snv --version` and the manifests of `lrpipe run` say `0.3.1+LABEL`.
 - lrpipe-sv `--read-support-genotypes` (and so `--accuracy` and `lrpipe run`) no longer writes
   insertions of 2.5 kb or more that pass the filters as `0/0`. They pass on their scaled support,
   so where their reads alone favour the reference they are now `0/1` with a GQ of 0. Their `VAF`
