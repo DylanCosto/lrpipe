@@ -7,7 +7,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::{chunk, pipeline, settings};
+use crate::{chunk, deepvariant, pipeline, settings};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ndarray::{Array2, Array3};
@@ -141,7 +141,10 @@ pub fn main(args: Vec<OsString>) -> Result<()> {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).try_init();
     match Cli::parse_from(settings::run_script_spellings(args)).command {
         Command::Pileup(args) => run_pileup(&args),
-        Command::Run(args) => pipeline::run(&args),
+        Command::Run(args) => match args.caller {
+            settings::Caller::Clair3 => pipeline::run(&args),
+            settings::Caller::DeepVariant => deepvariant::run(&args),
+        },
         Command::Phase(args) => Ok(snv_phase::phase_contig(&PhaseJob {
             variants: &args.variants,
             alignments: &args.bam,

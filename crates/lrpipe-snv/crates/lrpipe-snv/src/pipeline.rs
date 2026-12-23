@@ -1372,6 +1372,36 @@ pub(crate) const OWNER_MARKER: &str = ".lrpipe-snv";
 ///
 /// Returns `--bed-fn`'s rows, read once here.
 pub(crate) fn check_inputs(args: &RunArgs, settings: &Settings) -> Result<Option<Vec<(String, i64, i64)>>> {
+    check_files(args)?;
+    let mut checkpoints = vec![&settings.pileup_model];
+    if !args.pileup_only {
+        checkpoints.push(&settings.fa_model);
+    }
+    for checkpoint in checkpoints {
+        readable_file(checkpoint)
+            .with_context(|| format!("checking the model in --model-path {}", args.model_path.display()))?;
+    }
+    // Everything else a run reads before it writes, checked here so that a mistake fails with the
+    // previous run's results intact: they are removed next.
+    let bed = check_values(args)?;
+    let cpu = settings.model_config(InferenceDevice::Cpu, Precision::Float32);
+    load_pileup_model(&settings.pileup_model, cpu)
+        .with_context(|| format!("checking the pileup model {}", settings.pileup_model.display()))?;
+    if !args.pileup_only {
+        load_full_alignment_model(&settings.fa_model, cpu, snv_infer::FULL_ALIGNMENT_DEPTH)
+            .with_context(|| format!("checking the full-alignment model {}", settings.fa_model.display()))?;
+    }
+    // A device this build cannot use (CUDA without `gpu`, Metal without `metal` on macOS).
+    settings.model_config(settings.device, settings.precision).check().context("checking --device")?;
+    #[cfg(feature = "gpu")]
+    if let InferenceDevice::Cuda(device) = settings.device {
+        snv_infer::check_cuda_device(device).context("checking --device")?;
+    }
+    Ok(bed)
+}
+
+/// [`check_inputs`]' files but the model's: the reads, the reference and what says where to call.
+pub(crate) fn check_files(args: &RunArgs) -> Result<()> {
     AlignmentFile::open(&args.bam, &args.reference)
         .with_context(|| format!("checking --bam {} (and its index)", args.bam.display()))?;
     Fasta::open(&args.reference)
@@ -1392,16 +1422,11 @@ pub(crate) fn check_inputs(args: &RunArgs, settings: &Settings) -> Result<Option
             readable_file(path).with_context(|| format!("checking {option} {}", path.display()))?;
         }
     }
-    let mut checkpoints = vec![&settings.pileup_model];
-    if !args.pileup_only {
-        checkpoints.push(&settings.fa_model);
-    }
-    for checkpoint in checkpoints {
-        readable_file(checkpoint)
-            .with_context(|| format!("checking the model in --model-path {}", args.model_path.display()))?;
-    }
-    // Everything else a run reads before it writes, checked here so that a mistake fails with the
-    // previous run's results intact: they are removed next.
+    Ok(())
+}
+
+/// Checks `--bed-fn`'s rows, which it returns, and `--sample-name`.
+pub(crate) fn check_values(args: &RunArgs) -> Result<Option<Vec<(String, i64, i64)>>> {
     let bed = args
         .bed_fn
         .as_deref()
@@ -1409,19 +1434,6 @@ pub(crate) fn check_inputs(args: &RunArgs, settings: &Settings) -> Result<Option
         .transpose()?;
     if args.sample_name.is_empty() || args.sample_name.contains(['\t', '\n', '\r']) {
         bail!("--sample-name {:?}: a sample name must be non-empty and have no tabs or line breaks", args.sample_name);
-    }
-    let cpu = settings.model_config(InferenceDevice::Cpu, Precision::Float32);
-    load_pileup_model(&settings.pileup_model, cpu)
-        .with_context(|| format!("checking the pileup model {}", settings.pileup_model.display()))?;
-    if !args.pileup_only {
-        load_full_alignment_model(&settings.fa_model, cpu, snv_infer::FULL_ALIGNMENT_DEPTH)
-            .with_context(|| format!("checking the full-alignment model {}", settings.fa_model.display()))?;
-    }
-    // A device this build cannot use (CUDA without `gpu`, Metal without `metal` on macOS).
-    settings.model_config(settings.device, settings.precision).check().context("checking --device")?;
-    #[cfg(feature = "gpu")]
-    if let InferenceDevice::Cuda(device) = settings.device {
-        snv_infer::check_cuda_device(device).context("checking --device")?;
     }
     Ok(bed)
 }

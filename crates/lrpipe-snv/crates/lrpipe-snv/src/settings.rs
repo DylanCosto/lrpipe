@@ -53,6 +53,16 @@ impl Platform {
     }
 }
 
+/// Whose method and networks call the variants (`--caller`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Caller {
+    /// Clair3 2.0.3.
+    Clair3,
+    /// DeepVariant 1.10.0, for PacBio HiFi reads (`--platform hifi`).
+    #[value(name = "deepvariant")]
+    DeepVariant,
+}
+
 /// How the threads that wait for the GPU wait (`--gpu-wait`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum GpuWait {
@@ -102,9 +112,18 @@ pub(crate) struct RunArgs {
     /// Indexed reference FASTA (`--ref_fn`).
     #[arg(long = "ref", short = 'f', visible_alias = "ref-fn")]
     pub(crate) reference: PathBuf,
-    /// Model directory holding `pileup.pt` and `full_alignment.pt` (`--model_path`).
+    /// Model directory holding `pileup.pt` and `full_alignment.pt` (`--model_path`); with
+    /// `--caller deepvariant`, DeepVariant's `models/pacbio`, which holds `saved_model.pb`.
     #[arg(long, short = 'm')]
     pub(crate) model_path: PathBuf,
+    /// lrpipe-snv only: whose method and networks call the variants.
+    #[arg(long, value_enum, default_value = "clair3")]
+    pub(crate) caller: Caller,
+    /// With `--caller deepvariant`, the small model that settles the clear candidates (default:
+    /// `../../smallmodels/NAME/model.keras` from the model directory NAME, as DeepVariant's image
+    /// has them).
+    #[arg(long)]
+    pub(crate) small_model_path: Option<PathBuf>,
     /// Output directory (`--output`).
     #[arg(long, short = 'o')]
     pub(crate) output: PathBuf,

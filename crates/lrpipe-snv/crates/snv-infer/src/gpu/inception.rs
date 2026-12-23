@@ -39,6 +39,10 @@ const STEM_VALUES: usize = 47 * 71 * 64;
 const BLOCK_VALUES: usize = 10 * 16 * 288;
 const BRANCH_VALUES: usize = 10 * 16 * 96;
 
+/// Images that go through the network together at most: 2 GB of maps. More would not be faster, and
+/// a grid of the first convolution's blocks has room for little more.
+const BATCH: usize = 1024;
+
 impl GpuImageModel {
     /// Loads the network from its SavedModel, the directory `path`, onto CUDA device `device`.
     ///
@@ -74,7 +78,7 @@ impl GpuImageModel {
     }
 
     /// The probabilities of the reference, one alternate allele and two for each of `images`,
-    /// [`IMAGE_LEN`] bytes each (`[row][column][channel]`), which go through the network together.
+    /// [`IMAGE_LEN`] bytes each (`[row][column][channel]`).
     ///
     /// # Errors
     ///
@@ -84,16 +88,17 @@ impl GpuImageModel {
         if !images.len().is_multiple_of(IMAGE_LEN) {
             return Err(Error::InputLength { len: images.len(), tensor_len: IMAGE_LEN });
         }
-        let n = images.len() / IMAGE_LEN;
-        if n == 0 {
-            return Ok(Vec::new());
-        }
         let stream = self.gpu.stream.clone();
-        let on_device = self.buffers.images.ptr(&stream, images.len())?;
-        self.buffers.upload.upload(&stream, images, on_device)?;
-        let probabilities = self.forward(on_device, n)?;
-        let probabilities = self.buffers.download.download(&stream, probabilities, n * CLASSES)?;
-        Ok(probabilities.as_chunks().0.to_vec())
+        let mut probabilities = Vec::with_capacity(images.len() / IMAGE_LEN);
+        for images in images.chunks(BATCH * IMAGE_LEN) {
+            let n = images.len() / IMAGE_LEN;
+            let on_device = self.buffers.images.ptr(&stream, images.len())?;
+            self.buffers.upload.upload(&stream, images, on_device)?;
+            let on_device = self.forward(on_device, n)?;
+            let found = self.buffers.download.download(&stream, on_device, n * CLASSES)?;
+            probabilities.extend_from_slice(found.as_chunks().0);
+        }
+        Ok(probabilities)
     }
 
     /// Queues the network's kernels for the `n` images at `images`; the result is where their
