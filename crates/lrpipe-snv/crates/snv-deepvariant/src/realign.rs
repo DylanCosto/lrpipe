@@ -44,15 +44,27 @@ impl Haplotype {
         &self.bases
     }
 
-    /// Aligns a read, given its bases in upper case.
+    /// Aligns each of `reads`, given their bases in upper case.
     #[must_use]
-    pub fn place(&self, read: &[u8]) -> Placement {
-        if let Some(start) = self.place_gapless(read) {
-            return Placement::At(start as u32, vec![CigarOp { kind: OpKind::Match, len: read.len() as u32 }]);
-        }
-        let Some(alignment) = self.aligner.align_1_2_5(read) else { return Placement::Nowhere };
+    pub fn place(&self, reads: &[&[u8]]) -> Vec<Placement> {
+        let gapless: Vec<Option<usize>> = reads.iter().map(|read| self.place_gapless(read)).collect();
+        let others: Vec<&[u8]> =
+            reads.iter().zip(&gapless).filter(|(_, at)| at.is_none()).map(|(read, _)| *read).collect();
+        let mut alignments = self.aligner.align_each_1_2_5(&others).into_iter();
+        let placed = reads.iter().zip(gapless).map(|(read, at)| match at {
+            Some(start) => Placement::At(start as u32, vec![CigarOp { kind: OpKind::Match, len: read.len() as u32 }]),
+            None => match alignments.next().expect("one for each read") {
+                Some(alignment) => self.place_as(&alignment, read),
+                None => Placement::Nowhere,
+            },
+        });
+        placed.collect()
+    }
+
+    /// Where an alignment puts a read.
+    fn place_as(&self, alignment: &LocalAlignment, read: &[u8]) -> Placement {
         let left = self.bases.len() as u32 - alignment.ref_begin;
-        match to_reference(&alignment, read.len() as u32, left) {
+        match to_reference(alignment, read.len() as u32, left) {
             Some(ops) if self.is_normalized(&ops, alignment.ref_begin as usize, read) => {
                 Placement::At(alignment.ref_begin, ops)
             }

@@ -25,19 +25,22 @@ fn text(placement: &Placement) -> String {
     }
 }
 
-/// Checks every line of a case file and returns how many there were.
+/// Checks every line of a case file, those of one haplotype together, and returns how many there
+/// were.
 fn check(cases: &str) -> usize {
-    let mut haplotype = Haplotype::new(Vec::new());
-    for (number, line) in cases.lines().enumerate() {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let [bases, read, expected] = fields[..] else { panic!("line {}: {} columns", number + 1, fields.len()) };
-        if haplotype.bases() != bases.as_bytes() {
-            haplotype = Haplotype::new(bases.into());
+    let lines: Vec<[&str; 3]> = cases
+        .lines()
+        .map(|line| line.split('\t').collect::<Vec<_>>().try_into().expect("a haplotype, a read and its place"))
+        .collect();
+    for of_one in lines.chunk_by(|a, b| a[0] == b[0]) {
+        let reads: Vec<&[u8]> = of_one.iter().map(|line| line[1].as_bytes()).collect();
+        let placed = Haplotype::new(of_one[0][0].into()).place(&reads);
+        for ([bases, read, expected], placed) in of_one.iter().zip(&placed) {
+            assert_eq!(text(placed), *expected, "haplotype {bases}, read {read}");
         }
-        let placed = haplotype.place(read.as_bytes());
-        assert_eq!(text(&placed), expected, "line {}: haplotype {bases}, read {read}", number + 1);
+        assert_eq!(placed.len(), of_one.len());
     }
-    cases.lines().count()
+    lines.len()
 }
 
 #[test]

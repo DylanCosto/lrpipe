@@ -400,22 +400,29 @@ impl<'a> Images<'a> {
         }
         let haplotype = Haplotype::new(bases);
         // Reads with the same bases lie on it alike.
-        let mut known: Vec<(&[u8], Placement)> = Vec::new();
-        let mut placed: Vec<(usize, usize)> = Vec::with_capacity(self.trimmed.len());
-        for (i, trimmed) in self.trimmed.iter().enumerate() {
-            let read = self.bases(trimmed);
-            let place = known.iter().position(|&(bases, _)| bases == read).unwrap_or_else(|| {
-                known.push((read, haplotype.place(read)));
-                known.len() - 1
-            });
-            if known[place].1 != Placement::Nowhere {
-                placed.push((i, place));
-            }
-        }
+        let mut distinct: Vec<&[u8]> = Vec::new();
+        let numbers: Vec<usize> = self
+            .trimmed
+            .iter()
+            .map(|trimmed| {
+                let read = self.bases(trimmed);
+                distinct.iter().position(|&bases| bases == read).unwrap_or_else(|| {
+                    distinct.push(read);
+                    distinct.len() - 1
+                })
+            })
+            .collect();
+        let places = haplotype.place(&distinct);
+        let placed: Vec<(usize, &Placement)> = numbers
+            .iter()
+            .map(|&n| &places[n])
+            .enumerate()
+            .filter(|(_, place)| **place != Placement::Nowhere)
+            .collect();
         let at = |i: usize| {
             let (i, place) = placed[i];
             let trimmed = &self.trimmed[i];
-            let aligned = match &known[place].1 {
+            let aligned = match place {
                 Placement::At(position, ops) => self.aligned_at(trimmed, start + position, ops),
                 _ => self.aligned(trimmed),
             };
