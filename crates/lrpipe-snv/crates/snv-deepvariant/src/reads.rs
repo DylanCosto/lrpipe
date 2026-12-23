@@ -179,7 +179,8 @@ impl Reads {
     ///
     /// # Errors
     ///
-    /// If the reads cannot be read, or one has no base qualities.
+    /// If the reads cannot be read, one has no base qualities, or one's CIGAR does not fit its
+    /// bases.
     pub fn load(&mut self, source: &mut IndexedReads, contig: &str, partitions: &[Interval]) -> io::Result<()> {
         self.start(partitions);
         let [Some(first), Some(last)] = [partitions.first(), partitions.last()] else { return Ok(()) };
@@ -221,18 +222,16 @@ impl Reads {
         let len = sequence.len();
         let quality = record.quality_scores();
         let quality = quality.as_bytes();
+        let invalid = |what: std::fmt::Arguments<'_>| {
+            let message = format!("read {} {what}", String::from_utf8_lossy(name));
+            Err(io::Error::new(io::ErrorKind::InvalidData, message))
+        };
         if quality.len() != len || (len > 0 && quality[0] == 0xff) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "read {} has no base qualities, which DeepVariant's models need",
-                    String::from_utf8_lossy(name)
-                ),
-            ));
+            return invalid(format_args!("has no base qualities, which DeepVariant's models need"));
         }
 
         let ops_at = self.ops.len();
-        let mut covered = 0;
+        let (mut covered, mut aligned) = (0, 0);
         for op in record.cigar().as_bytes().as_chunks::<4>().0 {
             let op = u32::from_le_bytes(*op);
             let len = op >> 4;
@@ -244,15 +243,18 @@ impl Reads {
                 4 => OpKind::SoftClip,
                 5 => OpKind::HardClip,
                 6 => OpKind::Pad,
-                other => {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("CIGAR operation {other}")));
-                }
+                other => return invalid(format_args!("has the unknown CIGAR operation {other}")),
             };
-            covered += CigarOp { kind, len }.on_reference();
+            let op = CigarOp { kind, len };
+            covered += op.on_reference();
+            aligned += op.on_read();
             match self.ops[ops_at..].last_mut() {
                 Some(last) if last.kind == OpKind::Match && kind == OpKind::Match => last.len += len,
-                _ => self.ops.push(CigarOp { kind, len }),
+                _ => self.ops.push(op),
             }
+        }
+        if self.ops.len() > ops_at && aligned as usize != len {
+            return invalid(format_args!("has {len} bases, but its CIGAR is of {aligned}"));
         }
         let end = start + covered.max(1);
 
@@ -543,13 +545,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_read_without_qualities_is_refused() {
-        let mut made = Made::along(&contig(100), "bare", 20, "50M");
-        made.qual.fill(0xff);
-        let mut reads = Reads::default();
-        reads.start(&[Interval { start: 0, end: 100 }]);
-        let error = reads.push(&made.record()).expect_err("no qualities").to_string();
-        assert_eq!(error, "read bare has no base qualities, which DeepVariant's models need");
+    fn a_read_without_its_qualities_or_bases_is_refused() {
+        let refusal = |change: fn(&mut Made)| {
+            let mut made = Made::along(&contig(100), "bare", 20, "4S50M");
+            change(&mut made);
+            let mut reads = Reads::default();
+            reads.start(&[Interval { start: 0, end: 100 }]);
+            reads.push(&made.record()).expect_err("a read that cannot be used").to_string()
+        };
+        let no_qualities = refusal(|made| made.qual.fill(0xff));
+        assert_eq!(no_qualities, "read bare has no base qualities, which DeepVariant's models need");
+        let no_bases = refusal(|made| (made.seq, made.qual) = (Vec::new(), Vec::new()));
+        assert_eq!(no_bases, "read bare has 0 bases, but its CIGAR is of 54");
+        let other_bases = refusal(|made| made.cigar[1].0 += 1);
+        assert_eq!(other_bases, "read bare has 54 bases, but its CIGAR is of 55");
     }
 
     #[test]
