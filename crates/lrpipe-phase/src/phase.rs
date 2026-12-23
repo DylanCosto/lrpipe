@@ -583,7 +583,7 @@ impl Worker {
             &shared.bam_paths,
             opts.reference.as_deref(),
             opts.mapping_quality,
-            opts.use_supplementary,
+            opts.use_supplementary || opts.accuracy,
             opts.supplementary_distance_threshold,
             shared.decompression_threads,
         )?;

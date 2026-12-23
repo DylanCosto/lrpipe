@@ -18,6 +18,10 @@ use crate::unphase::run_unphase;
 use crate::variants::Realignment;
 use crate::vcf::PhaseTag;
 
+/// `phase --accuracy`: alignments of mapping quality 5 to 19 are used too, with small weights (see
+/// [`crate::local`]). On chr20-22 of a HiFi genome they add 0.4% phased variants and no errors.
+const ACCURACY_MAPPING_QUALITY: i32 = 5;
+
 #[derive(Parser)]
 #[command(
     name = "lrpipe-phase",
@@ -470,15 +474,9 @@ struct PhaseArgs {
     /// Coverage reduction parameter in the internal core phasing algorithm
     #[arg(long = "internal-downsampling", value_name = "COVERAGE", default_value_t = 15)]
     max_coverage: usize,
-    /// Minimum mapping quality (default with --accuracy: 5)
-    #[arg(
-        long = "mapping-quality",
-        visible_alias = "mapq",
-        value_name = "QUAL",
-        default_value_t = 20,
-        default_value_if("accuracy", "true", "5")
-    )]
-    mapping_quality: i32,
+    /// Minimum mapping quality (default: 20, or 5 with --accuracy)
+    #[arg(long = "mapping-quality", visible_alias = "mapq", value_name = "QUAL")]
+    mapping_quality: Option<i32>,
     /// Phase only SNVs
     #[arg(long)]
     only_snvs: bool,
@@ -527,7 +525,7 @@ struct PhaseArgs {
     /// Only work on samples mentioned in the provided PED file.
     #[arg(long)]
     use_ped_samples: bool,
-    /// Use also supplementary alignments (always on with --accuracy)
+    /// Use also supplementary alignments
     #[arg(long)]
     use_supplementary: bool,
     /// Skip supplementary alignments further than DIST bp away from the primary alignment
@@ -538,7 +536,8 @@ struct PhaseArgs {
     #[arg(short = 't', long, default_value_t = 1)]
     threads: usize,
     /// Phase as accurately as possible instead of as WhatsHap does: reads are compared with the haplotypes of
-    /// neighbouring variants together, and multi-ALT sites are phased too
+    /// neighbouring variants together, multi-ALT sites are phased too, and a read's supplementary alignments
+    /// are used with it. Meant for PacBio HiFi; needs --reference
     #[arg(long)]
     accuracy: bool,
     /// Memory in MB the phasing algorithm may use to keep backtrace tables instead of recomputing them
@@ -849,11 +848,11 @@ pub fn main(args: Vec<OsString>) -> Result<()> {
                 excluded_chromosomes: a.excluded_chromosomes,
                 ignore_read_groups: a.ignore_read_groups,
                 only_snvs: a.only_snvs,
-                mapping_quality: a.mapping_quality,
+                mapping_quality: a.mapping_quality.unwrap_or(if a.accuracy { ACCURACY_MAPPING_QUALITY } else { 20 }),
                 max_coverage: a.max_coverage,
                 tag,
                 read_list_filename: a.read_list_filename,
-                use_supplementary: a.use_supplementary || a.accuracy,
+                use_supplementary: a.use_supplementary,
                 supplementary_distance_threshold: a.supplementary_distance_threshold,
                 command_line: Some(command_line),
                 threads: a.threads,

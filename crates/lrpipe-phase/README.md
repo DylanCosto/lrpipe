@@ -47,12 +47,11 @@ these documents are from its development history, which this repository does not
   one is always phased. The estimate comes from the memory per variant of the
   chromosomes read so far, since most memory goes to a chromosome's reads. Does
   not change the output.
-- `--accuracy` (lrpipe-phase only, changes the output): phases one sample's variants from every
+- `--accuracy` also solves differently (single samples): variants are phased from every
   read instead of at most 15 per variant, by likelihood. A variant whose reads disagree with
   their other variants loses its weight (a false heterozygous call, an indel in a repeat), a
   block ends where the other way to join it is more than a quarter likely, and a variant is left
-  unphased where the other phase is more than a tenth likely. Uses supplementary alignments and
-  a minimum mapping quality of 5 unless `--mapping-quality` says otherwise. With `--ped`,
+  unphased where the other phase is more than a tenth likely. With `--ped`,
   `--distrust-genotypes` or another `--algorithm`, the variants are solved as without it.
 
 `lrpipe-phase haplotag` tags reads by haplotype (HP/PC/PS tags):
