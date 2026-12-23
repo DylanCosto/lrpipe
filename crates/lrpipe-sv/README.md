@@ -261,10 +261,11 @@ insertion GIAB has as 0/1 has 18 supporting reads of 33, scaled to 36: `DV=36`, 
 In the HG002, HG003, HG004 trio this was the largest source of Mendelian errors among long
 insertions: a heterozygous insertion called 1/1 in a parent or in the son.
 
-`--read-support-genotypes` computes GT, GQ, DR and DV of these insertions from the reads that
-support them. `VAF` and every filter keep the scaled support, so the same calls pass with the
-same positions, lengths and filters; only the genotype and the `PHASE` field's homozygous flag
-change. Whole genome, Truvari against GIAB v5.0q through `lrpipe run`'s phasing:
+`--read-support-genotypes` computes GT, GQ, DR, DV and `VAF` of these insertions from the reads
+that support them. Every filter keeps the scaled support, so the same calls pass with the same
+positions, lengths and filters; only the genotype, `VAF` and the `PHASE` field's homozygous flag
+change. An insertion that passes on its scaled support while its reads alone favour the reference
+(11 of 64, say) is written `0/1` with a GQ of 0, not `0/0`: filter on GQ to leave these out. Whole genome, Truvari against GIAB v5.0q through `lrpipe run`'s phasing:
 
 | data | `--accuracy` before | with `--read-support-genotypes` |
 |---|---:|---:|
@@ -274,6 +275,32 @@ change. Whole genome, Truvari against GIAB v5.0q through `lrpipe run`'s phasing:
 Precision, recall and F1 are unchanged, call for call. On the ONT trio (`lrpipe sv --accuracy`
 on each sample), Mendelian errors among PASS insertions of 1 kb or more fall from 15.1% to 6.6%
 (all SVs: 5.29% to 4.78%).
+
+### `--check-large-depth`
+
+Sniffles2 checks the coverage of a DEL or DUP of 50 to 200 kb at five points and does not check
+longer ones, so a pair of breakends that is really an inversion, a translocation or a repeat can
+pass as a DEL or DUP of megabases over sequence of unchanged depth. `--check-large-depth`
+compares, for each passing DEL and DUP above 200 kb, the median depth of the 1 kb windows inside it
+with that of the rest of its contig. A DEL above 0.75 of it, or a DUP below 1.25 (halfway to the
+loss or gain of one copy of two), gets the filter `DEPTH_UNCHANGED`; `--pass-only` leaves it out.
+The breakpoints may still be real, so the call is kept, but it is not a loss or gain. Windows with
+unknown bases (`N`) are left out if `--reference` is given; calls with fewer than 20 windows are
+left as they are. It is not part of `--accuracy`, and not for `--mosaic`, `--regions` or
+`--genotype-vcf`.
+
+### `--bnd-chromosomes-only`
+
+Leaves out breakends whose mate is on an unplaced, unlocalized, alternate or decoy contig, from the
+VCF and the SNF. Chromosomes are known by their human names: 1 to 22, X, Y, M and MT, with or
+without `chr`. Breakends *on* such contigs with their mate on a chromosome stay; `--contig` or a
+filter on `CHROM` leaves those out.
+
+### `--id-prefix`
+
+Record IDs are Sniffles2's by default, name included (`Sniffles2.INS.1AS0`).
+`--id-prefix lrpipe-sv.` writes `lrpipe-sv.INS.1AS0`, in the ID column and, for several samples,
+in the `ID` sample field. `lrpipe-sv phase` takes the prefix from the phasing evidence.
 
 ### Per-technology tuning (not adopted)
 

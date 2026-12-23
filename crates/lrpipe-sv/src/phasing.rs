@@ -39,7 +39,7 @@ use lrpipe_reads::haplotags::Haplotags;
 
 use crate::call::{self, Genotype, Phase, ReadPhase, SvCall};
 use crate::cluster::Leadtab;
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_ID_PREFIX};
 use crate::pickle::Value;
 use crate::reads::SvType;
 use crate::vcf;
@@ -65,10 +65,11 @@ fn gzip(text: &str) -> Result<Vec<u8>> {
 /// If compression fails.
 pub fn header(cfg: &Config) -> Result<Vec<u8>> {
     gzip(&format!(
-        "{MAGIC}\nthreshold={:?}\tsort={}\tno_qc={}\n",
+        "{MAGIC}\nthreshold={:?}\tsort={}\tno_qc={}\tid_prefix={}\n",
         cfg.args.phase_conflict_threshold,
         u8::from(cfg.sort),
-        u8::from(cfg.args.no_qc)
+        u8::from(cfg.args.no_qc),
+        cfg.args.id_prefix
     ))
 }
 
@@ -200,6 +201,8 @@ struct ContigEvidence {
 /// The options the evidence was written with.
 #[derive(Debug)]
 struct Written {
+    /// What the VCF's IDs start with.
+    id_prefix: String,
     threshold: f64,
     sort: bool,
     no_qc: bool,
@@ -222,6 +225,8 @@ fn read_evidence(path: &Path) -> Result<(Written, Vec<ContigEvidence>)> {
     let option =
         |key: &str| options.split('\t').find_map(|o| o.strip_prefix(key)?.strip_prefix('=')).ok_or_else(|| bad(n, key));
     let written = Written {
+        // Evidence from before --id-prefix does not name it.
+        id_prefix: option("id_prefix").map_or_else(|_| DEFAULT_ID_PREFIX.to_owned(), str::to_owned),
         threshold: option("threshold")?.parse().map_err(|_| bad(n, "threshold"))?,
         sort: option("sort")? == "1",
         no_qc: option("no_qc")? == "1",
@@ -420,8 +425,8 @@ pub fn main(args: Vec<std::ffi::OsString>) -> Result<()> {
     Ok(())
 }
 
-/// The input VCF's header and records by ID (without `Sniffles2.`).
-fn read_vcf(path: &Path) -> Result<(String, HashMap<String, String>)> {
+/// The input VCF's header and records by ID (without `id_prefix`).
+fn read_vcf(path: &Path, id_prefix: &str) -> Result<(String, HashMap<String, String>)> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut text = String::new();
     let mut reader = BufReader::new(file);
@@ -437,7 +442,7 @@ fn read_vcf(path: &Path) -> Result<(String, HashMap<String, String>)> {
             header.push_str(line);
             header.push('\n');
         } else if let Some(id) = line.split('\t').nth(2) {
-            let id = id.strip_prefix("Sniffles2.").unwrap_or(id).to_owned();
+            let id = id.strip_prefix(id_prefix).unwrap_or(id).to_owned();
             records.insert(id, line.to_owned());
         }
     }
@@ -453,7 +458,7 @@ fn write_vcf(
     contigs: &[ContigEvidence],
     phased: &HashMap<&str, (Phased, &Evidence)>,
 ) -> Result<()> {
-    let (header, mut records) = read_vcf(&args.input_vcf)?;
+    let (header, mut records) = read_vcf(&args.input_vcf, &written.id_prefix)?;
     let mut out = Vec::with_capacity(contigs.len());
     for contig in contigs {
         let mut calls: Vec<&Evidence> = contig
@@ -543,4 +548,32 @@ fn patch_candidate(candidate: &mut Value, phased: &HashMap<&str, (Phased, &Evide
         g[5] = crate::snf::phase_tuple(&p.phase);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[test]
+    fn records_are_found_by_the_id_prefix_the_run_wrote() {
+        let dir = std::env::temp_dir().join(format!("lrpipe-sv-id-prefix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let (evidence, vcf) = (dir.join("evidence.gz"), dir.join("in.vcf"));
+        for options in [&[][..], &["--id-prefix", "S1."], &["--id-prefix", ""]] {
+            let args = crate::config::Args::parse_from(["lrpipe-sv", "-i", "x.bam"].iter().chain(options));
+            let cfg = Config::from_args(args, String::new()).expect("valid options");
+            std::fs::write(&evidence, header(&cfg).expect("gzip")).expect("evidence");
+            std::fs::write(&vcf, format!("#CHROM\nchr1\t9\t{}DEL.1AS0\tN\n", cfg.args.id_prefix)).expect("VCF");
+            let (written, _) = read_evidence(&evidence).expect("evidence");
+            let (_, records) = read_vcf(&vcf, &written.id_prefix).expect("VCF");
+            assert!(records.contains_key("DEL.1AS0"), "{options:?}: {records:?}");
+        }
+        // Evidence from before --id-prefix, whose IDs are Sniffles2's.
+        std::fs::write(&evidence, gzip(&format!("{MAGIC}\nthreshold=0.1\tsort=1\tno_qc=0\n")).expect("gzip"))
+            .expect("evidence");
+        assert_eq!(read_evidence(&evidence).expect("evidence").0.id_prefix, "Sniffles2.");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

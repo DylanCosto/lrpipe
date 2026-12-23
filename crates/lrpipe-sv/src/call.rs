@@ -58,6 +58,18 @@ pub struct Phase {
     pub ps: Option<String>,
 }
 
+/// The filter of `--check-large-depth`.
+pub const LARGE_DEPTH_FILTER: &str = "DEPTH_UNCHANGED";
+/// `--check-large-depth`: the width of the windows whose depths it compares.
+const DEPTH_WINDOW: i64 = 1000;
+/// `--check-large-depth`: the fewest windows whose median it trusts.
+const DEPTH_MIN_WINDOWS: usize = 20;
+/// The largest depth of a deletion relative to the rest of its contig: halfway between no change
+/// (1) and the loss of one copy of two (0.5).
+const DEL_MAX_DEPTH_RATIO: f64 = 0.75;
+/// The smallest depth of a duplication: halfway between no change (1) and one more copy (1.5).
+const DUP_MIN_DEPTH_RATIO: f64 = 1.25;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Genotype {
     pub a: i64,
@@ -88,6 +100,9 @@ pub struct SvCall {
     pub svlen: i64,
     pub svlens: Option<Vec<i64>>,
     pub genotype: Option<Genotype>,
+    /// The share of the reads that support the call as the filters count it: `VAF`, but of the
+    /// scaled support of a long insertion with `--read-support-genotypes` too.
+    pub filter_vaf: f64,
     pub precise: bool,
     pub support: usize,
     pub rnames: Vec<Arc<[u8]>>,
@@ -302,6 +317,7 @@ pub fn call_from(mut cluster: Cluster, tab: &Leadtab, cfg: &Config) -> Option<Sv
         svlen,
         svlens: cfg.args.dev_emit_sv_lengths.then(|| svlens.clone()),
         genotype: None,
+        filter_vaf: 0.0,
         precise,
         support,
         rnames,
@@ -418,6 +434,69 @@ pub fn annotate_coverage(calls: &mut [SvCall], cv: &Coverage<'_>, cfg: &Config) 
             c.cov_down = v;
         }
     }
+}
+
+/// `--check-large-depth`: gives the passing DEL and DUP calls longer than Sniffles2's own coverage
+/// check covers (`--dev-longer-del`, `--dev-longer-dup`) the filter [`LARGE_DEPTH_FILTER`] when
+/// the depth inside them has not changed by at least half of one copy of two.
+///
+/// Compares the median depth of the [`DEPTH_WINDOW`] windows inside the call with that of the
+/// contig's other covered windows. Windows with `N` bases are left out. Calls with fewer than
+/// [`DEPTH_MIN_WINDOWS`] windows inside or outside are left as they are.
+pub fn check_large_depth(calls: &mut [SvCall], cv: &Coverage<'_>, cfg: &Config) {
+    let checked = |c: &SvCall| {
+        c.filter == "PASS"
+            && match c.svtype {
+                SvType::Del => c.svlen.abs() > cfg.dev_longer_del,
+                SvType::Dup => c.svlen.abs() > cfg.dev_longer_dup,
+                _ => false,
+            }
+    };
+    if !calls.iter().any(checked) {
+        return;
+    }
+    let sums = cv.window_sums(DEPTH_WINDOW);
+    // Whole windows without N bases, by position.
+    let windows: Vec<(i64, i64)> = (0..cv.len / DEPTH_WINDOW)
+        .map(|w| (w * DEPTH_WINDOW, sums[w as usize]))
+        .filter(|&(start, _)| cv.n_mask.is_none_or(|m| m.long_overlap(start, start + DEPTH_WINDOW, 1) == 0))
+        .collect();
+    for c in calls.iter_mut().filter(|c| checked(c)) {
+        let (start, end) = (c.pos, c.pos + c.svlen.abs());
+        let within = |s: i64| s >= start && s + DEPTH_WINDOW <= end;
+        let apart = |s: i64| s + DEPTH_WINDOW <= start || s >= end;
+        let inside: Vec<i64> = windows.iter().filter(|w| within(w.0)).map(|w| w.1).collect();
+        let outside: Vec<i64> = windows.iter().filter(|w| apart(w.0) && w.1 > 0).map(|w| w.1).collect();
+        if inside.len().min(outside.len()) < DEPTH_MIN_WINDOWS {
+            continue;
+        }
+        let ratio = median(inside) / median(outside);
+        let changed = if c.svtype == SvType::Del { ratio <= DEL_MAX_DEPTH_RATIO } else { ratio >= DUP_MIN_DEPTH_RATIO };
+        if !changed {
+            c.filter = LARGE_DEPTH_FILTER;
+            c.qc = c.qc && !cfg.args.pass_only;
+        }
+    }
+}
+
+/// `--bnd-chromosomes-only`: whether a call's mate, if it has one, is on a human chromosome.
+pub fn mate_on_chromosome(c: &SvCall) -> bool {
+    c.bnd.as_ref().is_none_or(|b| is_chromosome(&b.mate_contig))
+}
+
+/// Whether a contig is one of the human chromosomes 1 to 22, X, Y and M (or MT), with or without
+/// `chr`, and not an unplaced, unlocalized, alternate or decoy sequence.
+fn is_chromosome(contig: &str) -> bool {
+    let name = contig.strip_prefix("chr").unwrap_or(contig);
+    matches!(name, "X" | "Y" | "M" | "MT")
+        || (!name.starts_with(['0', '+']) && name.parse::<u8>().is_ok_and(|n| (1..=22).contains(&n)))
+}
+
+/// The median of some values.
+fn median(mut values: Vec<i64>) -> f64 {
+    values.sort_unstable();
+    let n = values.len();
+    (values[(n - 1) / 2] + values[n / 2]) as f64 / 2.0
 }
 
 fn rescale_support(c: &SvCall, cfg: &Config) -> i64 {
@@ -597,7 +676,7 @@ fn qc_sv_post_annotate(c: &mut SvCall, tab: &Leadtab, cfg: &Config, coverage_tot
         }};
     }
     let args = &cfg.args;
-    let af = c.info_num("VAF").unwrap_or(0.0);
+    let af = c.filter_vaf;
     let is_mosaic = af <= args.mosaic_af_max;
     let gt_low = c.genotype.as_ref().is_none_or(|g| g.a + g.b < 2);
     if c.cov_center < args.qc_coverage && gt_low && c.svtype != SvType::Del && c.svlen.abs() > args.long_del_length {
@@ -823,12 +902,15 @@ fn genotype_sv(c: &mut SvCall, cfg: &Config, phase: Phase, ins_tab: &Leadtab) {
     let coverage = read_coverage.max(support);
     let af = support as f64 / coverage as f64;
     let (gt1, gq, z) = genotype_likelihoods(support, coverage, args);
-    // --read-support-genotypes: only GT, GQ, DR and DV come from the reads; VAF and every filter
-    // keep the scaled support.
+    // --read-support-genotypes: GT, GQ, DR, DV and VAF come from the reads; every filter keeps
+    // the scaled support.
     let (gt1, gq, support, coverage) = if args.read_support_genotypes && c.svtype == SvType::Ins {
         let reads = c.support as i64;
         let reads_coverage = read_coverage.max(reads);
         let (gt, gq, _) = genotype_likelihoods(reads, reads_coverage, args);
+        // A call made on the scaled support has the insertion, though its reads alone favour
+        // the reference: heterozygous, of no quality.
+        let (gt, gq) = if gt == (0, 0) && gt1 != (0, 0) { ((0, 1), 0) } else { (gt, gq) };
         (gt, gq, reads, reads_coverage)
     } else {
         (gt1, gq, support, coverage)
@@ -847,7 +929,8 @@ fn genotype_sv(c: &mut SvCall, cfg: &Config, phase: Phase, ins_tab: &Leadtab) {
         (ga, gb) = (0, 1);
     }
     c.genotype = Some(Genotype { a: ga, b: gb, gq, dr: coverage - support, dv: support, phase });
-    c.info.insert("VAF", Info::Float(af));
+    c.filter_vaf = af;
+    c.info.insert("VAF", Info::Float(support as f64 / coverage as f64));
 }
 
 /// The likeliest genotype of `support` variant reads out of `coverage`, its GQ, and the Z score
@@ -1003,5 +1086,146 @@ mod tests {
         assert_eq!(scaled, 36);
         assert_eq!(genotype_likelihoods(scaled, scaled.max(33), &args).0, (1, 1));
         assert_eq!(genotype_likelihoods(reads, 33, &args).0, (0, 1));
+    }
+
+    /// A call of `support` reads at depth `depth` throughout, ready for genotyping.
+    fn call(svtype: SvType, svlen: i64, support: usize, depth: i64) -> SvCall {
+        SvCall {
+            svtype,
+            pos: 10_000,
+            end: 10_000 + if svtype == SvType::Ins { 0 } else { svlen.abs() },
+            id: "T.0S0".into(),
+            alt: Alt::Symbolic,
+            qual: 60,
+            filter: "PASS",
+            info: BTreeMap::new(),
+            svlen,
+            svlens: None,
+            genotype: None,
+            filter_vaf: 0.0,
+            precise: true,
+            support,
+            rnames: Vec::new(),
+            qc: true,
+            rescuable: false,
+            nm: 0.0,
+            fwd: support,
+            rev: 0,
+            cov_up: depth,
+            cov_start: depth,
+            cov_center: depth,
+            cov_end: depth,
+            cov_down: depth,
+            bnd: None,
+            cluster: Cluster::for_test(svtype, Vec::new()),
+        }
+    }
+
+    fn config(options: &[&str]) -> Config {
+        let args = Args::parse_from(["lrpipe-sv", "-i", "x.bam"].iter().chain(options));
+        Config::from_args(args, String::new()).expect("valid options")
+    }
+
+    /// (GT, GQ, DR, DV, VAF, passes) of an insertion of `svlen` bases.
+    fn genotyped(options: &[&str], svlen: i64, support: usize, depth: i64) -> ((i64, i64), i64, i64, i64, f64, bool) {
+        let cfg = config(options);
+        let mut c = call(SvType::Ins, svlen, support, depth);
+        genotype_sv(&mut c, &cfg, Phase::default(), &Leadtab::default());
+        let passes = c.filter == "PASS" && qc_sv_post_annotate(&mut c, &Leadtab::default(), &cfg, 60.0, 0.0);
+        let vaf = c.info_num("VAF").expect("VAF");
+        let g = c.genotype.expect("a genotype");
+        ((g.a, g.b), g.gq, g.dr, g.dv, vaf, passes)
+    }
+
+    #[test]
+    fn a_passing_long_insertion_is_not_homozygous_reference() {
+        // An 8,215-base insertion with 11 reads of 64, scaled to 30: heterozygous to Sniffles2.
+        let (gt, _, dr, dv, vaf, passes) = genotyped(&[], 8215, 11, 64);
+        assert_eq!((gt, dr, dv, vaf, passes), ((0, 1), 34, 30, 30.0 / 64.0, true));
+        // From its reads it still passes on the scaled support, so its genotype has the
+        // insertion, with no quality as the reads alone favour the reference.
+        let from_reads = genotyped(&["--read-support-genotypes"], 8215, 11, 64);
+        assert_eq!(from_reads, ((0, 1), 0, 53, 11, 11.0 / 64.0, true));
+        // Where the reads do support it, their genotype and its quality stand.
+        let (gt, gq, dr, dv, vaf, passes) = genotyped(&["--read-support-genotypes"], 2748, 18, 33);
+        assert_eq!((gt, dr, dv, vaf, passes), ((0, 1), 15, 18, 18.0 / 33.0, true));
+        assert!(gq > 0, "GQ {gq}");
+        // One that not even the scaled support favours is homozygous reference, and filtered.
+        let (gt, .., passes) = genotyped(&["--read-support-genotypes"], 2748, 2, 60);
+        assert_eq!((gt, passes), ((0, 0), false));
+    }
+
+    /// Reads of 10 kb over a 3 Mb contig, `depth` deep, and `inside` deep from 1 Mb to 1.5 Mb.
+    fn spans(depth: i64, inside: i64) -> Vec<(i64, i64)> {
+        let tile = |start: i64, end: i64, depth: i64| {
+            (start / 10_000..end / 10_000).flat_map(move |k| (0..depth).map(move |_| (k * 10_000, (k + 1) * 10_000)))
+        };
+        tile(0, 1_000_000, depth)
+            .chain(tile(1_000_000, 1_500_000, inside))
+            .chain(tile(1_500_000, 3_000_000, depth))
+            .collect()
+    }
+
+    /// The filter `--check-large-depth` leaves on a call from 1 Mb to 1.5 Mb.
+    fn depth_filter(svtype: SvType, inside: i64, mask: Option<&NRuns>, options: &[&str]) -> (&'static str, bool) {
+        let len = if svtype == SvType::Del { -500_000 } else { 500_000 };
+        let mut c = [call(svtype, len, 20, 40)];
+        c[0].pos = 1_000_000;
+        check_large_depth(&mut c, &Coverage::new(&spans(40, inside), 3_000_000, mask), &config(options));
+        (c[0].filter, c[0].qc)
+    }
+
+    #[test]
+    fn large_calls_without_a_change_in_depth_are_filtered() {
+        const UNCHANGED: (&str, bool) = (LARGE_DEPTH_FILTER, true);
+        const PASS: (&str, bool) = ("PASS", true);
+        for (svtype, inside, want) in [
+            (SvType::Del, 40, UNCHANGED),
+            (SvType::Del, 60, UNCHANGED),
+            (SvType::Del, 20, PASS),
+            (SvType::Del, 0, PASS),
+            (SvType::Dup, 40, UNCHANGED),
+            (SvType::Dup, 20, UNCHANGED),
+            (SvType::Dup, 60, PASS),
+            (SvType::Dup, 80, PASS),
+            (SvType::Inv, 40, PASS),
+        ] {
+            assert_eq!(depth_filter(svtype, inside, None, &[]), want, "{svtype:?} at depth {inside} of 40");
+        }
+        // --pass-only leaves them out.
+        assert_eq!(depth_filter(SvType::Dup, 40, None, &["--pass-only"]), (LARGE_DEPTH_FILTER, false));
+        // Those Sniffles2's check covers are its own.
+        assert_eq!(
+            depth_filter(SvType::Dup, 40, None, &["--dev-longer-dup", "500000", "--long-dup-length", "200000"]),
+            PASS
+        );
+    }
+
+    #[test]
+    fn large_calls_over_unknown_sequence_are_judged_on_the_known() {
+        // 300 of the 500 kb are N: a duplication by the rest, and no deletion.
+        let mask = NRuns::of(vec![(1_100_000, 1_400_000)]);
+        assert_eq!(depth_filter(SvType::Dup, 60, Some(&mask), &[]).0, "PASS");
+        assert_eq!(depth_filter(SvType::Del, 40, Some(&mask), &[]).0, LARGE_DEPTH_FILTER);
+        // All of it N: nothing to judge.
+        let mask = NRuns::of(vec![(1_000_000, 1_500_000)]);
+        assert_eq!(depth_filter(SvType::Dup, 40, Some(&mask), &[]).0, "PASS");
+    }
+
+    #[test]
+    fn breakends_to_other_contigs_are_told_apart() {
+        for name in ["chr1", "1", "chr22", "chrX", "Y", "chrM", "MT"] {
+            assert!(is_chromosome(name), "{name}");
+        }
+        let others = ["chrUn_KI270742v1", "chr1_KI270706v1_random", "chr6_GL000256v2_alt", "chrEBV", "GL000220.1"];
+        for name in others.into_iter().chain(["hs37d5", "chr0", "chr23", "chr01", "chr+1", "chr", ""]) {
+            assert!(!is_chromosome(name), "{name}");
+        }
+        let mut c = call(SvType::Bnd, 0, 10, 30);
+        assert!(mate_on_chromosome(&c), "a call without a mate stays");
+        for (mate, kept) in [("chr7", true), ("chrUn_KI270742v1", false)] {
+            c.bnd = Some(BndInfo { mate_contig: mate.into(), mate_ref_start: 5, is_first: true, is_reverse: false });
+            assert_eq!(mate_on_chromosome(&c), kept, "{mate}");
+        }
     }
 }

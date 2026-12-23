@@ -343,7 +343,7 @@ fn call_group(g: &Group, cfg: &Config, n_samples: usize, task_id: usize, sv_id: 
             dv: c.support,
             phase: Phase::default(),
         });
-        let id = format!("Sniffles2.{}", c.id);
+        let id = format!("{}{}", a.id_prefix, c.id);
         match genotypes.get_mut(&c.sample) {
             // Several candidates of one sample: keep the highest genotype, list all IDs.
             Some(cur) => {

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- lrpipe-sv `--read-support-genotypes` (and so `--accuracy` and `lrpipe run`) no longer writes
+  insertions of 2.5 kb or more that pass the filters as `0/0`. They pass on their scaled support,
+  so where their reads alone favour the reference they are now `0/1` with a GQ of 0. Their `VAF`
+  is now that of the `DR` and `DV` beside it; it was that of the scaled support. The same calls
+  pass, and output without the option is unchanged.
+- lrpipe-sv `--check-large-depth` gives DEL and DUP calls above 200 kb, which Sniffles2's coverage
+  check does not cover, the filter `DEPTH_UNCHANGED` when the depth inside them is that of the rest
+  of the contig. Off by default, and not part of `--accuracy`.
+- lrpipe-sv `--bnd-chromosomes-only` leaves out breakends whose mate is on an unplaced, alternate or
+  decoy contig. Off by default.
+- lrpipe-sv `--id-prefix` sets what record IDs start with, still `Sniffles2.` by default.
+
 ## 0.3.1
 
 - Release the output lock on refused runs and dry runs even if a child process

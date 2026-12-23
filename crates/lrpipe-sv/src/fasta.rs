@@ -183,6 +183,11 @@ pub struct NRuns {
 }
 
 impl NRuns {
+    #[cfg(test)]
+    pub(crate) fn of(runs: Vec<(i64, i64)>) -> NRuns {
+        NRuns { runs }
+    }
+
     /// Whether the base at `pos` is `N`.
     pub fn is_n(&self, pos: i64) -> bool {
         let k = self.runs.partition_point(|&(s, _)| s <= pos);

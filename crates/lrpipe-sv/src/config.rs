@@ -278,8 +278,9 @@ pub struct Args {
     /// lrpipe-sv improvement (changes output): genotype insertions of --long-ins-length or more
     /// from the reads that support them. Sniffles2 scales their support up with their length,
     /// for the reads clipped inside them, but already counts those reads (SUPPORT_LONG), so its
-    /// heterozygous long insertions come out 1/1. Only GT, GQ, DR and DV change: VAF and every
-    /// filter keep the scaled count, so the same calls pass
+    /// heterozygous long insertions come out 1/1. Only GT, GQ, DR, DV and VAF change: every
+    /// filter keeps the scaled count, so the same calls pass. One whose reads alone favour the
+    /// reference is 0/1 with GQ 0
     #[arg(long, help_heading = "lrpipe-sv improvements")]
     pub read_support_genotypes: bool,
     /// lrpipe-sv improvement (changes output): report two alleles at a locus when the
@@ -298,6 +299,21 @@ pub struct Args {
     /// --split-alleles: length noise floor, relative to the longer allele
     #[arg(long, default_value_t = 0.01, help_heading = "lrpipe-sv improvements")]
     pub split_noise: f64,
+    /// lrpipe-sv improvement (changes output): check the depth of the DEL and DUP calls longer
+    /// than Sniffles2's coverage check covers (200 kb). A DEL whose median depth is above 0.75 of
+    /// the rest of its contig's, or a DUP below 1.25, gets the filter DEPTH_UNCHANGED. Use with
+    /// --reference, so that unknown sequence (N) is left out. When combining SNFs, give it to
+    /// have the filter in the header
+    #[arg(long, conflicts_with_all = ["mosaic", "regions", "region", "genotype_vcf"], help_heading = "lrpipe-sv improvements")]
+    pub check_large_depth: bool,
+    /// lrpipe-sv improvement (changes output): leave out breakends (BND) whose mate is not on a
+    /// human chromosome (1 to 22, X, Y, M or MT, with or without chr), but on an unplaced,
+    /// unlocalized, alternate or decoy contig
+    #[arg(long, help_heading = "lrpipe-sv improvements")]
+    pub bnd_chromosomes_only: bool,
+    /// What every record's ID starts with, as in Sniffles2.INS.1AS0; may be empty
+    #[arg(long, value_name = "PREFIX", default_value = DEFAULT_ID_PREFIX, value_parser = id_prefix, help_heading = "lrpipe-sv improvements")]
+    pub id_prefix: String,
 
     /// Also write read depth, counted in the same pass over the reads, with output identical to
     /// `mosdepth -n` (and lrpipe-depth): PREFIX.mosdepth.summary.txt and .global.dist.txt, and with
@@ -682,6 +698,17 @@ pub fn is_bgzip_name(path: &str) -> bool {
     path.ends_with(".gz") || path.ends_with(".bgz")
 }
 
+/// `--id-prefix`'s default, Sniffles2's own.
+pub const DEFAULT_ID_PREFIX: &str = "Sniffles2.";
+
+/// Parses `--id-prefix`: characters that a VCF's ID column and its ID sample field can hold.
+fn id_prefix(text: &str) -> Result<String, String> {
+    match text.chars().find(|&c| !c.is_ascii_graphic() || matches!(c, ';' | ',' | ':')) {
+        Some(c) => Err(format!("{c:?} cannot be in a VCF record's ID")),
+        None => Ok(text.to_owned()),
+    }
+}
+
 /// How `--minsupport` is applied.
 #[derive(Debug, Clone, Copy)]
 pub enum MinSupport {
@@ -890,6 +917,19 @@ mod tests {
         let cnv = c.cnv.expect("--cnv");
         assert_eq!(cnv.only_chr, Some(vec!["c1".to_owned(), "c2".to_owned()]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn id_prefixes_that_break_a_vcf_are_refused() {
+        let prefix =
+            |p: &str| Args::try_parse_from(["lrpipe-sv", "-i", "x.bam", "--id-prefix", p]).map(|a| a.id_prefix);
+        assert_eq!(cfg(&[]).args.id_prefix, "Sniffles2.");
+        for good in ["", "lrpipe-sv.", "S1_"] {
+            assert_eq!(prefix(good).expect(good), good);
+        }
+        for bad in ["a b", "a\t", "a;b", "a,b", "a:b"] {
+            assert!(prefix(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

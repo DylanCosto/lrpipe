@@ -996,6 +996,12 @@ fn call_contig(
             }
         }
     }
+    if cfg.args.bnd_chromosomes_only {
+        candidates.retain(call::mate_on_chromosome);
+    }
+    if cfg.args.check_large_depth {
+        call::check_large_depth(&mut candidates, &coverage, cfg);
+    }
     let reference_of = || match (reference, fasta_contig) {
         (None, _) => vcf::Reference::Absent,
         (Some(_), None) => vcf::Reference::Missing,
