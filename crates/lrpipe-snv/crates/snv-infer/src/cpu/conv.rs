@@ -1,13 +1,14 @@
-//! 3x3 convolutions with padding 1 and a folded batch norm, as im2col and one matrix product.
+//! Convolutions with a folded batch norm, as im2col and one matrix product.
 
 use super::{Product, Strided, Weights, matmul};
 use crate::Error;
+use crate::inception::{Layer, Outputs};
 
 /// `eps` of every `nn.BatchNorm2d` in the full-alignment network.
 pub(crate) const BATCH_NORM_EPS: f32 = 1e-3;
 
-/// Narrower inputs go through im2col even at stride 1: the unit-stride products waste two
-/// columns of every `width + 2`, and a narrow input's im2col rows are few.
+/// Narrower inputs go through im2col even at stride 1: the unit-stride products of a 3x3 kernel
+/// waste two columns of every `width + 2`, and a narrow input's im2col rows are few.
 const MIN_UNIT_STRIDE_WIDTH: usize = 8;
 
 /// A batch norm in eval mode: `(x - mean) / sqrt(var + eps) * weight + bias`.
@@ -29,14 +30,20 @@ pub(crate) enum Epilogue<'a> {
     ResidualRelu(&'a [f32]),
 }
 
-/// An `nn.Conv2d` (3x3, padding 1, bias) followed by an eval-mode `nn.BatchNorm2d`, folded into
-/// one convolution over `[height][width][channel]` inputs.
+/// A convolution followed by an eval-mode batch norm, folded into one convolution over
+/// `[height][width][channel]` inputs.
 #[derive(Debug, Clone)]
 pub(crate) struct Conv {
     pub(crate) in_channels: usize,
     pub(crate) out_channels: usize,
+    /// Rows and columns of the kernel: 3x3 in the full-alignment network.
+    kernel: [usize; 2],
+    /// Rows of zeros above and below the input, and columns of them left and right: 1 and 1 in the
+    /// full-alignment network.
+    padding: [usize; 2],
     pub(crate) stride: usize,
-    /// `[k][out]` with `k = 9 * in` ordered as (row, column, channel), batch norm folded in.
+    /// `[k][out]` with `k = rows * columns * in` ordered as (row, column, channel), batch norm
+    /// folded in.
     pub(crate) weight: Vec<f32>,
     /// Per output channel, the bias with the batch norm folded in.
     pub(crate) bias: Vec<f32>,
@@ -45,8 +52,24 @@ pub(crate) struct Conv {
     pub(crate) scale: Vec<f32>,
 }
 
+impl From<Layer> for Conv {
+    fn from(layer: Layer) -> Self {
+        let Layer { kernel, inputs, outputs, stride, padding, mut weight, scale, bias } = layer;
+        for row in weight.chunks_exact_mut(outputs) {
+            row.iter_mut().zip(&scale).for_each(|(w, s)| *w *= s);
+        }
+        Self { in_channels: inputs, out_channels: outputs, kernel, padding, stride, weight, bias, scale }
+    }
+}
+
+impl Outputs for Conv {
+    fn outputs(&self) -> usize {
+        self.out_channels
+    }
+}
+
 impl Conv {
-    /// From PyTorch's `[out][in][3][3]` weights and `[out]` bias, followed by `bn`.
+    /// From PyTorch's `[out][in][3][3]` weights and `[out]` bias, with padding 1, followed by `bn`.
     ///
     /// # Panics
     ///
@@ -79,7 +102,8 @@ impl Conv {
                 }
             }
         }
-        Self { in_channels, out_channels, stride, weight: folded, bias: biases, scale: scales }
+        let (kernel, padding) = ([3, 3], [1, 1]);
+        Self { in_channels, out_channels, kernel, padding, stride, weight: folded, bias: biases, scale: scales }
     }
 
     /// The convolution `{prefix}.weight`/`.bias` of a checkpoint with the batch norm `{bn}.*`.
@@ -99,7 +123,8 @@ impl Conv {
 
     /// Output height and width for an input of `height` x `width`.
     pub(crate) fn output_size(&self, height: usize, width: usize) -> (usize, usize) {
-        ((height - 1) / self.stride + 1, (width - 1) / self.stride + 1)
+        let size = |len, i: usize| (len + 2 * self.padding[i] - self.kernel[i]) / self.stride + 1;
+        (size(height, 0), size(width, 1))
     }
 
     /// Convolves `images` inputs (`[image][height][width][in]`) into `output`
@@ -120,7 +145,11 @@ impl Conv {
         let (out_height, out_width) = self.output_size(height, width);
         output.clear();
         output.resize(images * out_height * out_width * self.out_channels, 0.0);
-        if self.stride == 1 && width >= MIN_UNIT_STRIDE_WIDTH {
+        if self.stride == 1 && self.kernel == [1, 1] {
+            let (rows, weight) = (images * height * width, &self.weight);
+            let (out_shape, shape) = (Strided::dense(rows, self.out_channels), Strided::dense(rows, self.in_channels));
+            matmul(output, out_shape, input, shape, weight, Product::Overwrite);
+        } else if self.stride == 1 && width >= MIN_UNIT_STRIDE_WIDTH {
             self.unit_stride(input, (height, width), output, scratch);
         } else {
             self.im2col(input, (images, height, width), output, &mut scratch.input);
@@ -145,10 +174,10 @@ impl Conv {
         }
     }
 
-    /// Stride 1 without im2col: in a zero-padded `[height + 2][width + 2][in]` copy of an image,
-    /// the three taps of a kernel row are `3 * in` adjacent values, so each kernel row is one
-    /// product over an overlapping view of the padded image. The products cover the padded
-    /// width; the two extra columns of each output row are dropped.
+    /// Stride 1 without im2col: in a zero-padded copy of an image (`[height + 2][width + 2][in]`
+    /// for a 3x3 kernel with padding 1), the taps of a kernel row are adjacent values, so each
+    /// kernel row is one product over an overlapping view of the padded image. The products cover
+    /// the padded width; the extra columns of each output row are dropped.
     fn unit_stride(
         &self,
         input: &[f32],
@@ -157,33 +186,37 @@ impl Conv {
         scratch: &mut ConvScratch,
     ) {
         let (cin, cout) = (self.in_channels, self.out_channels);
-        let padded_width = width + 2;
-        let rows = height * padded_width;
-        // The last view (kernel row 2) reads two positions past the padded image's end.
-        let positions = (height + 2) * padded_width + 2;
+        let ([kernel_height, kernel_width], [above, left]) = (self.kernel, self.padding);
+        let (out_height, out_width) = self.output_size(height, width);
+        let padded_width = width + 2 * left;
+        let rows = out_height * padded_width;
+        // The last kernel row's view reads past the padded image's end.
+        let positions = (height + 2 * above) * padded_width + kernel_width - 1;
         let ConvScratch { input: padded, wide } = scratch;
-        for (image, out) in input.chunks_exact(height * width * cin).zip(output.chunks_exact_mut(height * width * cout))
-        {
+        let outputs = output.chunks_exact_mut(out_height * out_width * cout);
+        for (image, out) in input.chunks_exact(height * width * cin).zip(outputs) {
             padded.clear();
             padded.resize(positions * cin, 0.0);
             for (y, row) in image.chunks_exact(width * cin).enumerate() {
-                padded[((y + 1) * padded_width + 1) * cin..][..width * cin].copy_from_slice(row);
+                padded[((y + above) * padded_width + left) * cin..][..width * cin].copy_from_slice(row);
             }
             wide.clear();
             wide.resize(rows * cout, 0.0);
-            for ky in 0..3 {
-                let view = Strided { rows, cols: 3 * cin, stride: cin };
-                let weights = &self.weight[ky * 3 * cin * cout..][..3 * cin * cout];
+            for ky in 0..kernel_height {
+                let view = Strided { rows, cols: kernel_width * cin, stride: cin };
+                let taps = kernel_width * cin * cout;
+                let weights = &self.weight[ky * taps..][..taps];
                 let product = if ky == 0 { Product::Overwrite } else { Product::Accumulate };
                 matmul(wide, Strided::dense(rows, cout), &padded[ky * padded_width * cin..], view, weights, product);
             }
-            for (out_row, wide_row) in out.chunks_exact_mut(width * cout).zip(wide.chunks_exact(padded_width * cout)) {
-                out_row.copy_from_slice(&wide_row[..width * cout]);
+            let wide_rows = wide.chunks_exact(padded_width * cout);
+            for (out_row, wide_row) in out.chunks_exact_mut(out_width * cout).zip(wide_rows) {
+                out_row.copy_from_slice(&wide_row[..out_width * cout]);
             }
         }
     }
 
-    /// Any stride: one row of `9 * in` values per output position (im2col), then one product.
+    /// Any stride: one row of the kernel's inputs per output position (im2col), then one product.
     fn im2col(
         &self,
         input: &[f32],
@@ -192,9 +225,10 @@ impl Conv {
         columns: &mut Vec<f32>,
     ) {
         let (cin, cout) = (self.in_channels, self.out_channels);
+        let ([kernel_height, kernel_width], [above, left]) = (self.kernel, self.padding);
         let (out_height, out_width) = self.output_size(height, width);
         let rows = images * out_height * out_width;
-        let k = 9 * cin;
+        let k = kernel_height * kernel_width * cin;
         columns.clear();
         columns.resize(rows * k, 0.0);
         let image_columns = columns.chunks_exact_mut(out_height * out_width * k);
@@ -202,14 +236,14 @@ impl Conv {
             for oy in 0..out_height {
                 for ox in 0..out_width {
                     let row = &mut columns[(oy * out_width + ox) * k..][..k];
-                    for ky in 0..3 {
-                        let Some(iy) = (oy * self.stride + ky).checked_sub(1).filter(|&y| y < height) else { continue };
-                        for kx in 0..3 {
-                            let Some(ix) = (ox * self.stride + kx).checked_sub(1).filter(|&x| x < width) else {
-                                continue;
-                            };
-                            row[(ky * 3 + kx) * cin..][..cin].copy_from_slice(&image[(iy * width + ix) * cin..][..cin]);
-                        }
+                    let (top, start) = (oy * self.stride, ox * self.stride);
+                    for ky in 0..kernel_height {
+                        let Some(iy) = (top + ky).checked_sub(above).filter(|&y| y < height) else { continue };
+                        // The kernel's columns that are inside the image, next to one another.
+                        let columns = left.saturating_sub(start)..kernel_width.min(width + left - start);
+                        let from = (iy * width + start + columns.start - left) * cin;
+                        let taps = &mut row[(ky * kernel_width + columns.start) * cin..][..columns.len() * cin];
+                        taps.copy_from_slice(&image[from..][..columns.len() * cin]);
                     }
                 }
             }

@@ -14,18 +14,21 @@ mod checkpoint;
 mod cpu;
 #[cfg(feature = "gpu")]
 mod gpu;
+mod inception;
 mod int8;
 mod keras;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal;
+mod saved_model;
 mod zip;
 
 use std::path::{Path, PathBuf};
 
 pub use checkpoint::{CheckpointTensor, TensorValues, read_state_dict};
-pub use cpu::{CpuFullAlignmentModel, CpuPileupModel, SMALL_MODEL_FEATURES, SmallModel};
+pub use cpu::{CpuFullAlignmentModel, CpuImageModel, CpuPileupModel, SMALL_MODEL_FEATURES, SmallModel};
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuFullAlignmentModel, GpuPileupModel, check_cuda_device, use_nvrtc};
+pub use inception::{IMAGE_LEN, IMAGE_SHAPE};
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use metal::{MetalFullAlignmentModel, MetalPileupModel};
 

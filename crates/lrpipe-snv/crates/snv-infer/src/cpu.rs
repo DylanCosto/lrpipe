@@ -10,6 +10,7 @@
 mod activation;
 pub(crate) mod conv;
 pub(crate) mod full_alignment;
+mod inception;
 pub(crate) mod pileup;
 mod small;
 #[cfg(test)]
@@ -29,6 +30,7 @@ use crate::checkpoint::{CheckpointTensor, TensorValues, read_state_dict};
 pub(crate) use conv::BatchNorm;
 pub(crate) use conv::{Conv, Epilogue};
 pub use full_alignment::CpuFullAlignmentModel;
+pub use inception::CpuImageModel;
 pub use pileup::CpuPileupModel;
 pub use small::{SMALL_MODEL_FEATURES, SmallModel};
 
@@ -221,12 +223,12 @@ impl Weights {
         Self { path: path.to_owned(), tensors: tensors.into_iter().collect() }
     }
 
-    fn bad(&self, what: String) -> Error {
+    pub(crate) fn bad(&self, what: String) -> Error {
         Error::Checkpoint { path: self.path.clone(), what }
     }
 
     /// The shape and values of the `float32` tensor `name`.
-    fn take(&mut self, name: &str) -> Result<(Vec<usize>, Vec<f32>), Error> {
+    pub(crate) fn take(&mut self, name: &str) -> Result<(Vec<usize>, Vec<f32>), Error> {
         let tensor = self.tensors.remove(name).ok_or_else(|| Error::MissingWeight { name: name.to_owned() })?;
         match tensor.values {
             TensorValues::F32(values) => Ok((tensor.shape, values)),
@@ -235,7 +237,7 @@ impl Weights {
     }
 
     /// The `float32` vector `name`, which must hold `len` values.
-    fn take_vector(&mut self, name: &str, len: usize) -> Result<Vec<f32>, Error> {
+    pub(crate) fn take_vector(&mut self, name: &str, len: usize) -> Result<Vec<f32>, Error> {
         let (shape, values) = self.take(name)?;
         if shape != [len] {
             return Err(self.bad(format!("{name} has shape {shape:?}, expected [{len}]")));
@@ -244,7 +246,7 @@ impl Weights {
     }
 
     /// `shape` as `N` dimensions.
-    fn dims<const N: usize>(&self, name: &str, shape: &[usize]) -> Result<[usize; N], Error> {
+    pub(crate) fn dims<const N: usize>(&self, name: &str, shape: &[usize]) -> Result<[usize; N], Error> {
         shape.try_into().map_err(|_| self.bad(format!("{name} has shape {shape:?}, expected {N} dimensions")))
     }
 }
