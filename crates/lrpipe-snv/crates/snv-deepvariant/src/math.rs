@@ -28,9 +28,8 @@ pub fn log10_sum_exp(log10: &[f64]) -> f64 {
     max + log10.iter().map(|x| 10_f64.powf(x - max)).sum::<f64>().log10()
 }
 
-/// `log10` probabilities scaled to add up to 1.
-#[must_use]
-pub fn normalize_log10<const N: usize>(log10: [f64; N]) -> [f64; N] {
-    let sum = log10_sum_exp(&log10);
-    log10.map(|x| (x - sum).min(0.0))
+/// Scales `log10` probabilities to add up to 1.
+pub fn normalize_log10(log10: &mut [f64]) {
+    let sum = log10_sum_exp(log10);
+    log10.iter_mut().for_each(|x| *x = (*x - sum).min(0.0));
 }

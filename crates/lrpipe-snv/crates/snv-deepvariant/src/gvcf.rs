@@ -39,18 +39,19 @@ static CONFIDENCES: LazyLock<Vec<Confidence>> = LazyLock::new(|| {
 
 impl Confidence {
     fn new(reference: u32, depth: u32) -> Self {
-        let likelihoods = if depth == 0 {
-            normalize_log10([-1.0; 3])
+        let mut likelihoods = if depth == 0 {
+            [-1.0; 3]
         } else {
             let (reference, other) = (f64::from(reference), f64::from(depth - reference));
             let ln_10 = 10_f64.ln();
             let (wrong, right) = (ERROR.ln() / ln_10, (-ERROR).ln_1p() / ln_10);
-            normalize_log10([
+            [
                 reference * right + other * wrong,
                 -f64::from(depth) * 2_f64.ln() / ln_10,
                 reference * wrong + other * right,
-            ])
+            ]
         };
+        normalize_log10(&mut likelihoods);
         let error = (1.0 - 10_f64.powf(likelihoods[0])).log10();
         let quality = if error.is_finite() { (-10.0 * error).floor().min(MAX_QUALITY) } else { MAX_QUALITY } as u8;
         Self {
@@ -62,35 +63,34 @@ impl Confidence {
     }
 
     /// The confidence where `reference` of `depth` reads show the reference.
-    fn index(reference: u32, depth: u32) -> u16 {
+    #[must_use]
+    pub fn of(reference: u32, depth: u32) -> &'static Self {
+        let confidences: &'static [Self] = &CONFIDENCES;
+        &confidences[Self::index(reference, depth)]
+    }
+
+    /// Its place in [`CONFIDENCES`].
+    fn index(reference: u32, depth: u32) -> usize {
         let (reference, depth) = if depth > MAX_DEPTH {
             let share = f64::from(reference) / f64::from(depth);
             ((share * f64::from(MAX_DEPTH)).ceil() as u32, MAX_DEPTH)
         } else {
             (reference, depth)
         };
-        (depth * (depth + 1) / 2 + reference) as u16
+        (depth * (depth + 1) / 2 + reference) as usize
     }
 }
 
 /// Neighbouring positions without a variant that one gVCF record stands for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Block {
     /// The positions.
     pub interval: Interval,
     /// The lowest depth among them.
     pub min_depth: u32,
-    /// The [`Confidence`] of the first position with the lowest quality.
-    confidence: u16,
-}
-
-impl Block {
-    /// How sure the reads make it that the positions are as the reference is: the least sure
-    /// position's confidence.
-    #[must_use]
-    pub fn confidence(&self) -> &'static Confidence {
-        &CONFIDENCES[usize::from(self.confidence)]
-    }
+    /// How sure the reads make it that the positions are as the reference is: what they say of the
+    /// first position with the lowest quality.
+    pub confidence: &'static Confidence,
 }
 
 /// Appends the blocks of the positions from `start` on to `blocks`.
@@ -99,33 +99,34 @@ impl Block {
 /// the contig's bases. Positions whose base is not A, C, G or T are in no block, and one where 0/0
 /// is not the likeliest genotype is a block of its own.
 pub fn blocks(start: u32, depths: impl Iterator<Item = (u32, u32)>, contig: &[u8], blocks: &mut Vec<Block>) {
-    let confidences: &[Confidence] = &CONFIDENCES;
-    // The last block and its positions' bin, while a position may still join it.
-    let mut open: Option<(Block, Confidence)> = None;
+    let confidences: &'static [Confidence] = &CONFIDENCES;
+    // The last block, while a position may still join it.
+    let mut open: Option<Block> = None;
     for (position, (reference, depth)) in (start..).zip(depths) {
         if !is_canonical(contig[position as usize]) {
-            blocks.extend(open.take().map(|(block, _)| block));
+            blocks.extend(open.take());
             continue;
         }
-        let index = Confidence::index(reference, depth);
-        let confidence = &confidences[usize::from(index)];
+        let confidence = &confidences[Confidence::index(reference, depth)];
         match &mut open {
-            Some((block, least)) if confidence.is_reference && least.is_reference && confidence.bin == least.bin => {
+            Some(block)
+                if confidence.is_reference
+                    && block.confidence.is_reference
+                    && confidence.bin == block.confidence.bin =>
+            {
                 block.interval.end = position + 1;
                 block.min_depth = block.min_depth.min(depth);
-                if confidence.quality < least.quality {
-                    block.confidence = index;
-                    *least = *confidence;
+                if confidence.quality < block.confidence.quality {
+                    block.confidence = confidence;
                 }
             }
             _ => {
                 let interval = Interval { start: position, end: position + 1 };
-                let next = (Block { interval, min_depth: depth, confidence: index }, *confidence);
-                blocks.extend(open.replace(next).map(|(block, _)| block));
+                blocks.extend(open.replace(Block { interval, min_depth: depth, confidence }));
             }
         }
     }
-    blocks.extend(open.map(|(block, _)| block));
+    blocks.extend(open);
 }
 
 #[cfg(test)]
@@ -147,9 +148,7 @@ mod tests {
         blocks(2, depths.into_iter(), b"NNACGTACNG", &mut found);
         let shape: Vec<_> = found
             .iter()
-            .map(|b| {
-                (b.interval.start, b.interval.end, b.min_depth, b.confidence().quality, b.confidence().is_reference)
-            })
+            .map(|b| (b.interval.start, b.interval.end, b.min_depth, b.confidence.quality, b.confidence.is_reference))
             .collect();
         // Positions 4 to 6 are likelier heterozygous, and 8 has no base.
         assert_eq!(shape[0], (2, 4, 40, 50, true));

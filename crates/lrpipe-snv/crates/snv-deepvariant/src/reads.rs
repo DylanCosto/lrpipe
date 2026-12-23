@@ -1,6 +1,6 @@
 //! The aligned reads of a stretch of a contig, decoded once for every partition they lie in.
 
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io;
 
 use lrpipe_reads::{Decoding, Fields, IndexedReads, MdNm, Tags};
@@ -69,7 +69,7 @@ struct Stored {
     seq: (usize, u32),
     ops: (usize, u32),
     name: (usize, u32),
-    name_hash: u64,
+    key: u64,
     mapping_quality: u8,
     number: u8,
     reverse: bool,
@@ -93,6 +93,8 @@ pub struct Read<'a> {
     pub name: &'a [u8],
     /// 1 for the second read of a pair, else 0.
     pub number: u8,
+    /// A hash of its name and number, by which it is known in other partitions too.
+    pub key: u64,
     /// Its mapping quality.
     pub mapping_quality: u8,
     /// Whether it is on the reverse strand.
@@ -109,7 +111,6 @@ pub struct Reads {
     qual: Vec<u8>,
     ops: Vec<CigarOp>,
     names: Vec<u8>,
-    hasher: RandomState,
 }
 
 /// The two bases of each packed byte, as htslib spells them.
@@ -216,15 +217,16 @@ impl Reads {
 
         let name_at = self.names.len();
         self.names.extend_from_slice(name);
+        let number = u8::from(flags.is_segmented() && !flags.is_first_segment());
         self.reads.push(Stored {
             start,
             end: start + covered.max(1),
             seq: (seq_at, len as u32),
             ops: (ops_at, (self.ops.len() - ops_at) as u32),
             name: (name_at, name.len() as u32),
-            name_hash: self.hasher.hash_one(name),
+            key: BuildHasherDefault::<DefaultHasher>::default().hash_one((name, number)),
             mapping_quality,
-            number: u8::from(flags.is_segmented() && !flags.is_first_segment()),
+            number,
             reverse: flags.is_reverse_complemented(),
             supplementary: flags.is_supplementary(),
         });
@@ -262,6 +264,7 @@ impl Reads {
             ops: part(&self.ops, read.ops),
             name: part(&self.names, read.name),
             number: read.number,
+            key: read.key,
             mapping_quality: read.mapping_quality,
             reverse: read.reverse,
             supplementary: read.supplementary,
@@ -296,23 +299,22 @@ impl Reads {
     /// For each of `chosen`, the last of them with its name and number, or nothing when all names
     /// differ.
     fn last_named(&self, chosen: &[u32]) -> Option<Vec<u32>> {
-        let mut by_name: Vec<(u64, u8, u32)> = (0..chosen.len() as u32)
-            .map(|i| {
-                let read = &self.reads[chosen[i as usize] as usize];
-                (read.name_hash, read.number, i)
-            })
-            .collect();
-        by_name.sort_unstable();
-        if by_name.windows(2).all(|w| (w[0].0, w[0].1) != (w[1].0, w[1].1)) {
+        let mut by_key: Vec<(u64, u32)> =
+            (0..).zip(chosen).map(|(i, &read)| (self.reads[read as usize].key, i)).collect();
+        by_key.sort_unstable();
+        if by_key.windows(2).all(|w| w[0].0 != w[1].0) {
             return None;
         }
+        let name = |i: u32| {
+            let read = self.get(chosen[i as usize]);
+            (read.name, read.number)
+        };
         let mut last: Vec<u32> = (0..chosen.len() as u32).collect();
-        for same in by_name.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).filter(|same| same.len() > 1) {
+        for same in by_key.chunk_by(|a, b| a.0 == b.0).filter(|same| same.len() > 1) {
             // Different names can share a hash, so the names decide.
-            for &(_, _, i) in same {
-                let name = self.get(chosen[i as usize]).name;
-                let named = same.iter().rfind(|&&(_, _, j)| self.get(chosen[j as usize]).name == name);
-                last[i as usize] = named.map_or(i, |&(_, _, j)| j);
+            for &(_, i) in same {
+                let named = same.iter().rfind(|&&(_, j)| name(j) == name(i));
+                last[i as usize] = named.map_or(i, |&(_, j)| j);
             }
         }
         Some(last)

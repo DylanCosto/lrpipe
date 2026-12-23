@@ -182,7 +182,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let within = counts.depths().skip((partition.start - padded.start) as usize).take(partition.len());
         gvcf::blocks(partition.start, within, &bases, &mut blocks);
         for block in blocks {
-            let confidence = block.confidence();
+            let confidence = block.confidence;
             writeln!(
                 gvcf_out,
                 "{n}\t{contig}\t{}\t{}\t{}\t<*>\t{}\t{}\t{}\t{}",
