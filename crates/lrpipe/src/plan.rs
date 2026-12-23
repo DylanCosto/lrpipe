@@ -929,10 +929,10 @@ pub(crate) fn expected_memory(name: StageName, platform: Platform) -> f64 {
 }
 
 /// lrpipe-snv's peak memory calling as DeepVariant, in GiB, as [`expected_memory`] has the others.
-/// Calling the whole genome of HG002 HiFi (2026-12-23, on a GPU) took 6.5 with 16 threads and 3.4
-/// with 4, and lrpipe-phase, which phases the calls after it, 4.5 with 4 threads; with 16 it takes
-/// 8.2 on Clair3's calls of such reads (BENCHMARKS.md).
-const DEEPVARIANT_MEMORY: f64 = 10.0;
+/// The whole genome of HG002 HiFi (2026-12-23, on a GPU) took 6.4 with 16 threads, and 15.3 as
+/// lrpipe-phase phased the calls after that, up to 8 chromosomes at a time; with 4 threads 3.4 and
+/// 4.5.
+const DEEPVARIANT_MEMORY: f64 = 17.0;
 
 /// What each CRAM input adds to the merge-reads stage's peak memory, in GiB: its containers being
 /// decoded, and the reference it is decoded against. That is the bases of its slices' spans,
