@@ -1251,6 +1251,89 @@ fn pacbio_headers_and_several_read_groups_choose_or_refuse() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// DeepVariant's model for PacBio HiFi reads as its image lays it out in `dir`, with no weights.
+fn install_deepvariant(dir: &Path) {
+    let settings = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../lrpipe-snv/crates/lrpipe-snv/src/deepvariant/model_settings.json");
+    let settings = fs::read_to_string(settings).expect("the model's settings");
+    for (file, text) in [
+        ("models/pacbio/model.example_info.json", settings.as_str()),
+        ("models/pacbio/variables/variables.index", "index"),
+        ("models/pacbio/variables/variables.data-00000-of-00001", "weights"),
+        ("smallmodels/pacbio/model.keras", "small model"),
+    ] {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().expect("in the directory")).expect("directory");
+        fs::write(path, text).expect("written");
+    }
+}
+
+#[test]
+fn deepvariants_calling_is_chosen_recorded_and_refused_for_other_reads() {
+    let _serial = serial();
+    let dir = fake_site("deepvariant", "");
+    install_models(&dir, &["hifi_revio"]);
+    install_deepvariant(&dir.join("dv"));
+    let revio = "@RG\tID:m84\tPL:PACBIO\tDS:READTYPE=CCS;BINDINGKIT=102-739-100\tPU:m84\tPM:REVIO\tSM:S";
+    write_bam(&dir.join("hifi.bam"), &[revio]);
+    let args = ["--config", "site.toml", "--reads", "hifi.bam", "--output", "out", "--analyses", "snv"];
+    let deepvariant = [&args[..], &["--snv-caller", "deepvariant"]].concat();
+
+    // Clair3 calls unless asked otherwise, whatever the site configures for DeepVariant.
+    site_with_snv(&dir, "models = \"models\"\ndeepvariant_model = \"dv/models/pacbio\"\n");
+    let out = lrpipe_run_on(&dir, "hifi", &args).output().expect("lrpipe runs");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let manifest = written_manifest(&dir.join("out/manifest.json"));
+    assert!(manifest["snv_model"]["path"].as_str().expect("a path").ends_with("models/hifi_revio"), "{manifest}");
+    assert!(!manifest["stages"][0]["command"].to_string().contains("--caller"), "{manifest}");
+
+    // DeepVariant's model reruns the calling, and is what the manifest records.
+    let out = lrpipe_run_on(&dir, "hifi", &deepvariant).output().expect("lrpipe runs");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let manifest = written_manifest(&dir.join("out/manifest.json"));
+    assert_eq!(stage_statuses(&manifest)[0], "succeeded", "{manifest}");
+    let model = fs::canonicalize(&dir).expect("canonical").join("dv/models/pacbio");
+    assert_eq!(manifest["snv_model"]["path"], model.to_str().expect("UTF-8"), "{manifest}");
+    assert_eq!(manifest["snv_model"]["by"], "snv.deepvariant_model");
+    assert_eq!(manifest["snv_model"]["reason"], "DeepVariant 1.10.0's model for PacBio HiFi reads");
+    assert!(manifest["stages"][0]["command"].to_string().contains("\"--caller\",\"deepvariant\""), "{manifest}");
+    for file in ["model.keras", "variables.index", "variables.data-00000-of-00001", "model.example_info.json"] {
+        let role = format!("deepvariant_{file}");
+        assert!(manifest["resources"][&role]["sha256"].is_string(), "{role}: {manifest}");
+    }
+    assert!(manifest["resources"].get("hifi_model").is_none(), "{manifest}");
+    let out = lrpipe_run_on(&dir, "hifi", &deepvariant).output().expect("lrpipe runs");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stage_statuses(&written_manifest(&dir.join("out/manifest.json")))[0], "skipped");
+
+    // Other weights of the same model rerun it.
+    fs::write(dir.join("dv/smallmodels/pacbio/model.keras"), "another small model").expect("written");
+    let out = lrpipe_run_on(&dir, "hifi", &deepvariant).output().expect("lrpipe runs");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stage_statuses(&written_manifest(&dir.join("out/manifest.json")))[0], "succeeded");
+
+    // Reads and genomes it is not for, a model that is not there and one of other settings are
+    // refused before anything is written.
+    let refused = |platform: &str, reads: &str, more: &[&str], says: &str| {
+        let mut command = lrpipe_run_on(&dir, platform, &["--config", "site.toml", "--reads", reads]);
+        command.args(["--output", "none", "--analyses", "snv", "--snv-caller", "deepvariant"]).args(more);
+        let out = command.output().expect("lrpipe runs");
+        assert_eq!(out.status.code(), Some(2), "{says}: {}", stderr(&out));
+        assert!(stderr(&out).contains(says), "{says}: {}", stderr(&out));
+        assert!(!dir.join("none").exists(), "refused before writing anything");
+    };
+    refused("ont", "reads.bam", &[], "--snv-caller deepvariant calls human PacBio HiFi reads");
+    refused("hifi", "reads.bam", &[], "the header says these are Oxford Nanopore reads");
+    refused("hifi", "hifi.bam", &["--model", "models/hifi_revio"], "the snv model given by --model");
+    fs::write(dir.join("dv/models/pacbio/model.example_info.json"), "{\"version\": \"1.9.0\"}").expect("written");
+    refused("hifi", "hifi.bam", &[], "the snv model given by snv.deepvariant_model");
+    site_with_snv(&dir, "models = \"models\"\n");
+    refused("hifi", "hifi.bam", &[], "--snv-caller deepvariant needs the PacBio model of DeepVariant 1.10.0");
+    site_with_snv(&dir, "models = \"models\"\ndevice = \"metal\"\ndeepvariant_model = \"dv/models/pacbio\"\n");
+    refused("hifi", "hifi.bam", &[], "metal");
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_model_given_for_a_run_without_snvs_is_warned_of() {
     let _serial = serial();

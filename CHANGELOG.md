@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `lrpipe snv --caller deepvariant` calls PacBio HiFi reads as DeepVariant 1.10.0 does, with
+  DeepVariant's own networks run in Rust on the CPU or an NVIDIA GPU. `lrpipe run` calls with it
+  given `--snv-caller deepvariant` and, in the site configuration's `[snv]`, `deepvariant_model`:
+  the networks' files, which come with DeepVariant and not with lrpipe. Clair3's calling stays
+  the default, unchanged.
 - A build made with `LRPIPE_BUILD_LABEL` set has that label after its version: `lrpipe --version`,
   `lrpipe snv --version` and the manifests of `lrpipe run` say `0.3.1+LABEL`.
 - lrpipe-sv `--read-support-genotypes` (and so `--accuracy` and `lrpipe run`) no longer writes

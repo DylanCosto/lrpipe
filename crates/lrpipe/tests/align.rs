@@ -265,7 +265,7 @@ fn unaligned_reads_are_aligned_by_bonefish_keeping_their_tags_and_read_groups() 
         fastq: false,
     };
     let choice = snv_model::choose(&text, &request).expect("a model");
-    assert!(choice.path.ends_with("r1041_e82_400bps_sup_v500"), "{choice:?}");
+    assert!(choice.networks.dir().ends_with("r1041_e82_400bps_sup_v500"), "{choice:?}");
 
     // Every read mapped, its base modifications and read group as written.
     let mut seen = BTreeMap::new();

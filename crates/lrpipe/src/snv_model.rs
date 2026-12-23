@@ -16,6 +16,8 @@
 //! * read groups basecalled differently leave no one model to choose: an error, unless one is
 //!   given;
 //! * a move-table (`_with_mv`) model, which lrpipe-snv runs only with dwell time, is refused.
+//!
+//! DeepVariant has one model for PacBio HiFi reads, which [`deepvariant`] checks the reads for.
 
 pub mod table;
 
@@ -23,6 +25,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use lrpipe_snv::DeepVariantModel;
 use pasta::sam;
 
 use crate::plan::Platform;
@@ -63,11 +66,50 @@ pub struct Request<'a> {
     pub fastq: bool,
 }
 
+/// The networks lrpipe-snv calls a sample's reads with, and so whose method.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Networks {
+    /// Those of the Clair3 model in this directory.
+    Clair3(PathBuf),
+    /// DeepVariant's for PacBio HiFi reads.
+    DeepVariant(DeepVariantModel),
+}
+
+impl Networks {
+    /// The model's directory.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        match self {
+            Self::Clair3(dir) => dir,
+            Self::DeepVariant(model) => model.dir(),
+        }
+    }
+
+    /// The files a run reads of it on `platform`, each with its name in the manifest.
+    #[must_use]
+    pub fn files(&self, platform: Platform) -> Vec<(String, PathBuf)> {
+        match self {
+            Self::Clair3(dir) => {
+                let role = format!("{}_model", platform.as_str());
+                let full_alignment = format!("{role}_full_alignment");
+                vec![(role, network(dir, "pileup")), (full_alignment, network(dir, "full_alignment"))]
+            }
+            Self::DeepVariant(model) => {
+                let named = |path: PathBuf| {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    (format!("deepvariant_{name}"), path)
+                };
+                model.files().into_iter().map(named).collect()
+            }
+        }
+    }
+}
+
 /// The model a run calls with, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
-    /// Its directory.
-    pub path: PathBuf,
+    /// The model.
+    pub networks: Networks,
     /// How it was found: `--model`, `snv.ont_model`, or `snv.models` for one chosen from the
     /// header.
     pub by: String,
@@ -346,20 +388,11 @@ fn is_move_table(path: &Path) -> bool {
     name.contains("with_mv") || name.contains("with_move")
 }
 
-/// The model for the reads `header` describes, or the given one checked against them.
-///
-/// # Errors
-///
-/// If the header contradicts a given model ([`ModelError::Mismatch`], unless
-/// [`Mismatch::Warn`]) or it is a move-table model; or, with none given, if there is no models
-/// directory, the header does not say enough or names several basecall models, or the directory
-/// holds no model for the reads.
-pub fn choose(header: &str, request: &Request<'_>) -> Result<Choice, ModelError> {
-    let platform = request.platform;
-    let reads = sequenced(header);
-    let mut warnings = Vec::new();
-    let mut problems = Vec::new();
-    for s in &reads {
+/// Whether the reads `header` describes are the `platform`'s: what contradicts it, and what the run
+/// should be warned of.
+fn compare(reads: &[Sequenced], platform: Platform) -> (Vec<String>, Vec<String>) {
+    let (mut problems, mut warnings) = (Vec::new(), Vec::new());
+    for s in reads {
         match s.platform() {
             Some(p) if p == platform => {}
             Some(_) => problems
@@ -379,6 +412,39 @@ pub fn choose(header: &str, request: &Request<'_>) -> Result<Choice, ModelError>
             }
         }
     }
+    (problems, warnings)
+}
+
+/// DeepVariant's `model`, given `by` an option or key, for the reads `header` describes, which must
+/// be PacBio HiFi's.
+///
+/// # Errors
+///
+/// If the header says they are not ([`ModelError::Mismatch`], unless [`Mismatch::Warn`]).
+pub fn deepvariant(
+    header: &str,
+    model: DeepVariantModel,
+    by: String,
+    mismatch: Mismatch,
+) -> Result<Choice, ModelError> {
+    let (problems, mut warnings) = compare(&sequenced(header), Platform::Hifi);
+    settle(problems, mismatch, &mut warnings)?;
+    let reason = "DeepVariant 1.10.0's model for PacBio HiFi reads".to_owned();
+    Ok(Choice { networks: Networks::DeepVariant(model), by, reason, warnings })
+}
+
+/// The Clair3 model for the reads `header` describes, or the given one checked against them.
+///
+/// # Errors
+///
+/// If the header contradicts a given model ([`ModelError::Mismatch`], unless
+/// [`Mismatch::Warn`]) or it is a move-table model; or, with none given, if there is no models
+/// directory, the header does not say enough or names several basecall models, or the directory
+/// holds no model for the reads.
+pub fn choose(header: &str, request: &Request<'_>) -> Result<Choice, ModelError> {
+    let platform = request.platform;
+    let reads = sequenced(header);
+    let (mut problems, mut warnings) = compare(&reads, platform);
     let ours = described(&reads, platform, &mut warnings);
 
     if let Some(given) = &request.given {
@@ -422,7 +488,7 @@ pub fn choose(header: &str, request: &Request<'_>) -> Result<Choice, ModelError>
             }
         };
         settle(problems, request.mismatch, &mut warnings)?;
-        return Ok(Choice { path: given.path.clone(), by: given.by.clone(), reason, warnings });
+        return Ok(Choice { networks: Networks::Clair3(given.path.clone()), by: given.by.clone(), reason, warnings });
     }
 
     let Some(dir) = request.models else { return Err(ModelError::NoModel(platform.as_str())) };
@@ -471,7 +537,7 @@ pub fn choose(header: &str, request: &Request<'_>) -> Result<Choice, ModelError>
             format!("chosen from the header for {}, not Clair3's model for them (see the warning)", found.reads)
         }
     };
-    Ok(Choice { path: dir.join(chosen.name), by: "snv.models".into(), reason, warnings })
+    Ok(Choice { networks: Networks::Clair3(dir.join(chosen.name)), by: "snv.models".into(), reason, warnings })
 }
 
 /// The read groups of the platform that say what made them, each once, with a warning for those
@@ -701,8 +767,66 @@ fn nearest_ont(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Files laid out as in DeepVariant's image, with the settings of its model but no weights,
+    /// removed when dropped.
+    pub(crate) struct DeepVariantImage(PathBuf);
+
+    impl DeepVariantImage {
+        pub(crate) fn new(test: &str) -> Self {
+            let image = Self(std::env::temp_dir().join(format!("lrpipe-deepvariant-{test}-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&image.0);
+            let settings = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../lrpipe-snv/crates/lrpipe-snv/src/deepvariant/model_settings.json");
+            for dir in ["models/pacbio/variables", "smallmodels/pacbio"] {
+                std::fs::create_dir_all(image.0.join(dir)).expect("created");
+            }
+            std::fs::copy(settings, image.0.join("models/pacbio/model.example_info.json")).expect("copied");
+            for file in snv_infer::IMAGE_MODEL_FILES {
+                std::fs::write(image.0.join("models/pacbio").join(file), "").expect("written");
+            }
+            std::fs::write(image.0.join("smallmodels/pacbio/model.keras"), "").expect("written");
+            image
+        }
+
+        pub(crate) fn model(&self) -> DeepVariantModel {
+            DeepVariantModel::find(&self.0.join("models/pacbio"), None, "--small").expect("a model")
+        }
+    }
+
+    impl Drop for DeepVariantImage {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn deepvariants_model_is_for_hifi_reads() {
+        let image = DeepVariantImage::new("hifi");
+        let choose = |header: &str, mismatch| deepvariant(header, image.model(), "--model".into(), mismatch);
+        let choice = choose(&pacbio("REVIO", "CCS"), Mismatch::Error).expect("HiFi reads");
+        assert_eq!((choice.networks.dir(), choice.by.as_str()), (image.model().dir(), "--model"));
+        assert!(choice.warnings.is_empty(), "{:?}", choice.warnings);
+        // As with Clair3's: a header that says nothing is no contradiction.
+        assert!(choose("", Mismatch::Error).expect("nothing known").warnings.is_empty());
+        for other in [ont("dna_r10.4.1_e8.2_400bps_sup@v5.0.0"), pacbio("SEQUELII", "SUBREAD")] {
+            let e = choose(&other, Mismatch::Error).expect_err("other reads");
+            assert!(matches!(e, ModelError::Mismatch(_)), "{e}");
+            assert_eq!(choose(&other, Mismatch::Warn).expect("let through").warnings.len(), 1);
+        }
+        let roles: Vec<String> = choice.networks.files(Platform::Hifi).into_iter().map(|(role, _)| role).collect();
+        assert_eq!(
+            roles,
+            [
+                "deepvariant_model.keras",
+                "deepvariant_variables.index",
+                "deepvariant_variables.data-00000-of-00001",
+                "deepvariant_model.example_info.json",
+            ]
+        );
+    }
 
     fn ont(basecall_model: &str) -> String {
         format!("@HD\tVN:1.6\n@RG\tID:a\tPL:ONT\tPM:PC48B260\tDS:basecall_model={basecall_model} runid=x\tSM:S\n")
@@ -748,7 +872,7 @@ mod tests {
     }
 
     fn name(choice: &Choice) -> String {
-        choice.path.file_name().expect("a name").to_string_lossy().into_owned()
+        choice.networks.dir().file_name().expect("a name").to_string_lossy().into_owned()
     }
 
     /// A header naming the reads `model` was trained on.
@@ -777,7 +901,7 @@ mod tests {
             if !guppy {
                 let choice = choose(&header, &auto(platform, &all)).unwrap_or_else(|e| panic!("{}: {e}", model.name));
                 assert_eq!(name(&choice), model.name, "{header}");
-                assert_eq!(choice.path, all.0.join(model.name));
+                assert_eq!(choice.networks, Networks::Clair3(all.0.join(model.name)));
                 assert_eq!(choice.by, "snv.models");
                 assert!(choice.warnings.is_empty(), "{}: {:?}", model.name, choice.warnings);
             }
@@ -1067,7 +1191,7 @@ mod tests {
             assert!(e.contains(says) && e.ends_with("or --model-mismatch warn to run anyway"), "{e}");
             // With --model-mismatch warn, the run goes on with the model, warned.
             let choice = choose(&header, &given(Platform::Ont, model, Mismatch::Warn)).expect("warned");
-            assert_eq!(choice.path, PathBuf::from(model));
+            assert_eq!(choice.networks.dir(), Path::new(model));
             assert!(
                 choice.warnings.iter().any(|w| w.contains(says) && w.ends_with("(--model-mismatch warn)")),
                 "{:?}",
@@ -1142,7 +1266,7 @@ mod tests {
     fn a_given_model_lrpipe_does_not_know_is_warned_of_not_refused() {
         let header = ont("dna_r10.4.1_e8.2_400bps_sup@v5.0.0");
         let choice = choose(&header, &given(Platform::Ont, "/m/my_finetuned_model", Mismatch::Error)).expect("custom");
-        assert_eq!(choice.path, PathBuf::from("/m/my_finetuned_model"));
+        assert_eq!(choice.networks.dir(), Path::new("/m/my_finetuned_model"));
         let [warning] = &choice.warnings[..] else { panic!("{:?}", choice.warnings) };
         assert!(warning.contains("not one of Clair3's models by name"), "{warning}");
         // Still the reads must be the platform's.

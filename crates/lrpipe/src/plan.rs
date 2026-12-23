@@ -33,6 +33,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{Estimate, MethylationReport, Site};
 use crate::provenance::{self, hex};
+use crate::snv_model::Networks;
 use lrpipe_reads::regions::Regions;
 
 /// The pipeline's stages, in the order they are listed.
@@ -335,9 +336,9 @@ pub struct Sample {
     pub platform: Platform,
     /// Sex chromosomes for human calling, or no sex chromosomes for haploid bacterial calling.
     pub sex: Sex,
-    /// The Clair3 model directory lrpipe-snv calls the reads with ([`crate::snv_model::choose`]);
-    /// without one, the site's for the platform.
-    pub model: Option<PathBuf>,
+    /// The model lrpipe-snv calls the reads with ([`crate::snv_model`]); without one, the site's
+    /// Clair3 model for the platform.
+    pub model: Option<Networks>,
     /// The regions the analyses are restricted to (`lrpipe run --regions`); none for the whole
     /// genome.
     pub regions: Option<Targets>,
@@ -927,6 +928,12 @@ pub(crate) fn expected_memory(name: StageName, platform: Platform) -> f64 {
     }
 }
 
+/// lrpipe-snv's peak memory calling as DeepVariant, in GiB, as [`expected_memory`] has the others.
+/// Calling the whole genome of HG002 HiFi (2026-12-23, on a GPU) took 6.5 with 16 threads and 3.4
+/// with 4, and lrpipe-phase, which phases the calls after it, 4.5 with 4 threads; with 16 it takes
+/// 8.2 on Clair3's calls of such reads (BENCHMARKS.md).
+const DEEPVARIANT_MEMORY: f64 = 10.0;
+
 /// What each CRAM input adds to the merge-reads stage's peak memory, in GiB: its containers being
 /// decoded, and the reference it is decoded against. That is the bases of its slices' spans,
 /// or a whole contig for a slice spanning half of one (a short contig), only the contig being
@@ -1050,6 +1057,12 @@ pub enum PlanError {
          genome's, which the regions alone do not give"
     )]
     CnvInRegions,
+    /// DeepVariant's calling is asked for of reads or a genome it is not for.
+    #[error(
+        "--snv-caller deepvariant calls human PacBio HiFi reads (--platform hifi without --bacterial): give \
+         --snv-caller clair3 for others"
+    )]
+    NotForDeepVariant,
 }
 
 /// A tool binary: the configured path, else its usual name on `PATH`.
@@ -1077,8 +1090,9 @@ impl Args {
 /// # Errors
 ///
 /// If no analyses are chosen, the configuration has no lrpipe-snv model for the sample's
-/// platform and the SNVs are needed, tandem repeats are chosen without a catalogue, or a
-/// bacterial run requests analyses other than SNVs and small indels.
+/// platform and the SNVs are needed, or DeepVariant's for reads it does not call, tandem repeats
+/// are chosen without a catalogue, or a bacterial run requests analyses other than SNVs and small
+/// indels.
 pub fn plan(site: &Site, sample: &Sample, options: Options, layout: &Layout) -> Result<Vec<Stage>, PlanError> {
     let mut stages = plan_calling(site, sample, options, layout)?;
     // The stage writing `sample.reads`, when the input is not them already.
@@ -1520,20 +1534,34 @@ fn snv_stage(
         Platform::Hifi => site.snv.hifi_model.as_ref(),
         Platform::Ont => site.snv.ont_model.as_ref(),
     };
-    let model = sample.model.as_ref().or(configured).ok_or(PlanError::NoModel(sample.platform.as_str()))?;
-    let mut args = Args::default()
+    let model = match (&sample.model, configured) {
+        (Some(model), _) => model.clone(),
+        (None, Some(dir)) => Networks::Clair3(dir.clone()),
+        (None, None) => return Err(PlanError::NoModel(sample.platform.as_str())),
+    };
+    let args = Args::default()
         .arg("snv")
         .arg("run")
         .opt("--bam", reads)
         .opt("--ref", &site.reference)
-        .opt("--model-path", model)
+        .opt("--model-path", model.dir())
         .opt("--platform", sample.platform.as_str())
         .opt("--sample-name", &sample.name)
         .opt("--threads", options.threads.snv.to_string())
-        .opt("--device", &site.snv.device)
+        .opt("--device", &site.snv.device);
+    let (args, memory_gib) = match &model {
         // Include read order in the stage fingerprint so resume refreshes calls made in file order.
-        .opt("--read-order", "canonical")
-        .opt("--output", layout.snv_dir());
+        Networks::Clair3(_) => {
+            (args.opt("--read-order", "canonical"), expected_memory(StageName::Snv, sample.platform))
+        }
+        Networks::DeepVariant(_) if sample.platform != Platform::Hifi || sample.sex == Sex::NotApplicable => {
+            return Err(PlanError::NotForDeepVariant);
+        }
+        Networks::DeepVariant(model) => {
+            (args.opt("--caller", "deepvariant").opt("--small-model-path", model.small()), DEEPVARIANT_MEMORY)
+        }
+    };
+    let mut args = args.opt("--output", layout.snv_dir());
     // Clair3's: whole contigs as `--ctg_name`, which calls them as a run of the whole genome
     // does, other regions as `--bed_fn`, whose candidates must overlap them.
     let mut bed = None;
@@ -1564,7 +1592,9 @@ fn snv_stage(
     }
     // `--approximate` changes only CPU calling, which it makes more than twice as fast with 8-bit
     // networks (HG002 ONT chr20: 60 s against 139 s, 99.2% of the PASS calls the same).
-    args = args.arg("--approximate");
+    if let Networks::Clair3(_) = model {
+        args = args.arg("--approximate");
+    }
     // Clair3's `--enable_phasing`: lrpipe-phase phases the final calls too, into
     // phased_merge_output.vcf.gz.
     let mut outputs = with_tabix_index(layout.snv_vcf()).to_vec();
@@ -1584,19 +1614,15 @@ fn snv_stage(
         program: tool(site.tools.lrpipe.as_deref(), "lrpipe"),
         args: args.0,
         // The networks' weights too: a model replaced in the same directory reruns calling.
-        inputs: [
-            reads.to_path_buf(),
-            site.reference.clone(),
-            crate::snv_model::network(model, "pileup"),
-            crate::snv_model::network(model, "full_alignment"),
-        ]
-        .into_iter()
-        .chain(par_bed)
-        .chain(bed)
-        .collect(),
+        inputs: [reads.to_path_buf(), site.reference.clone()]
+            .into_iter()
+            .chain(model.files(sample.platform).into_iter().map(|(_, file)| file))
+            .chain(par_bed)
+            .chain(bed)
+            .collect(),
         outputs,
         after: Vec::new(),
-        memory_gib: expected_memory(StageName::Snv, sample.platform),
+        memory_gib,
         priority: Priority::Critical,
         scratch: None,
     })
@@ -2221,7 +2247,8 @@ mod tests {
 
     #[test]
     fn the_chosen_model_is_the_snv_stages_and_its_weights_are_inputs() {
-        let chosen = Sample { model: Some("/models/r1041_e82_400bps_sup_v500".into()), ..sample(Platform::Ont) };
+        let clair3 = |dir: &str| Some(Networks::Clair3(dir.into()));
+        let chosen = Sample { model: clair3("/models/r1041_e82_400bps_sup_v500"), ..sample(Platform::Ont) };
         let stages = plan(&site(""), &chosen, with(&[Analysis::Snv]), &Layout::new("/out", "S")).expect("plannable");
         assert!(words(&stages[0]).contains("--model-path /models/r1041_e82_400bps_sup_v500 "), "{}", words(&stages[0]));
         for weights in ["pileup.pt", "full_alignment.pt"] {
@@ -2229,10 +2256,39 @@ mod tests {
             assert!(stages[0].inputs.contains(&path), "another model reruns calling: {}", path.display());
         }
         // Over the site's for the platform.
-        let hifi = Sample { model: Some("/models/hifi_revio".into()), ..sample(Platform::Hifi) };
+        let hifi = Sample { model: clair3("/models/hifi_revio"), ..sample(Platform::Hifi) };
         let stages = plan(&site(""), &hifi, with(&[Analysis::Snv]), &Layout::new("/out", "S")).expect("plannable");
         assert!(words(&stages[0]).contains("--model-path /models/hifi_revio "), "{}", words(&stages[0]));
         assert!(Analyses::of(&[Analysis::Cnv]).calls_snvs() && !Analyses::of(&[Analysis::Sv]).calls_snvs());
+    }
+
+    #[test]
+    fn deepvariants_model_calls_hifi_reads_as_deepvariant() {
+        let image = crate::snv_model::tests::DeepVariantImage::new("plan");
+        let networks = Networks::DeepVariant(image.model());
+        let called = |platform, sex, analysis| {
+            let sample = Sample { model: Some(networks.clone()), sex, ..sample(platform) };
+            plan(&site(""), &sample, with(&[analysis]), &Layout::new("/out", "S"))
+        };
+        let stages = called(Platform::Hifi, Sex::Male, Analysis::Phase).expect("plannable");
+        let command = words(&stages[0]);
+        for args in [
+            format!("--model-path {} ", image.model().dir().display()),
+            format!("--caller deepvariant --small-model-path {} ", image.model().small().display()),
+            "--gender male --par-regions-bed ".into(),
+            "--enable-phasing=true".into(),
+        ] {
+            assert!(command.contains(&args), "{args}: {command}");
+        }
+        // Clair3's options, which it refuses.
+        assert!(!command.contains("--approximate") && !command.contains("--read-order"), "{command}");
+        for file in image.model().files() {
+            assert!(stages[0].inputs.contains(&file), "another model reruns calling: {}", file.display());
+        }
+        for (platform, sex) in [(Platform::Ont, Sex::Male), (Platform::Hifi, Sex::NotApplicable)] {
+            let error = called(platform, sex, Analysis::Snv).expect_err("not for DeepVariant");
+            assert!(matches!(error, PlanError::NotForDeepVariant), "{error}");
+        }
     }
 
     /// F5: several BAMs and CRAMs are merged first, by a stage every other one follows and reads

@@ -194,7 +194,7 @@ pub struct SexEvidence {
     pub chry: f64,
 }
 
-/// The Clair3 model lrpipe-snv called with, and why ([`crate::snv_model::Choice`]).
+/// The model lrpipe-snv called with, and why ([`crate::snv_model::Choice`]).
 #[derive(Clone, Debug, Serialize)]
 pub struct ModelRecord {
     /// Its directory.

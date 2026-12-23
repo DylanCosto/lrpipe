@@ -30,10 +30,11 @@ use crate::plan::{
 use crate::provenance::{FileRecord, ToolRecord, utc};
 use crate::run::{self, Event, Rerun, RunError, Settings};
 use crate::sex;
-use crate::snv_model::{self, Choice, Given, Mismatch, ModelError, Request};
+use crate::snv_model::{self, Choice, Given, Mismatch, ModelError, Networks, Request};
 use crate::tui;
 use lrpipe_reads::par::Build;
 use lrpipe_reads::{IndexedReads, Reference};
+use lrpipe_snv::DeepVariantModel;
 
 /// `eprintln!` that never panics: a run's progress goes to stderr, which may stop taking it (a
 /// pipe whose reader exited, a terminal closed after `disown`) while hours of stages are still
@@ -151,9 +152,15 @@ struct RunArgs {
     /// `phase`, SVs, CNVs and tandem repeats) as one; each tool's own files are written either way
     #[arg(long, value_enum, default_value_t = OnOff::On)]
     merged_vcf: OnOff,
+    /// Whose method and networks call the SNVs and small indels: clair3 (Clair3 2.0.3's), or
+    /// deepvariant (DeepVariant 1.10.0's, for PacBio HiFi reads), with the model of the site
+    /// configuration's snv.deepvariant_model or of --model
+    #[arg(long, value_enum, default_value_t = SnvCallerArg::Clair3)]
+    snv_caller: SnvCallerArg,
     /// The Clair3 model for the reads, in place of the site configuration's or the one chosen
     /// from the reads' header: a model's name in the configuration's snv.models directory (as
-    /// r1041_e82_400bps_sup_v500), or a model directory (a path with a /)
+    /// r1041_e82_400bps_sup_v500), or a model directory (a path with a /); with --snv-caller
+    /// deepvariant, DeepVariant's model directory
     #[arg(long)]
     model: Option<PathBuf>,
     /// What a model for another platform or chemistry than the reads' header says does: stops
@@ -351,6 +358,13 @@ enum OnOff {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum SnvCallerArg {
+    Clair3,
+    #[value(name = "deepvariant")]
+    DeepVariant,
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum SvModeArg {
     Accuracy,
@@ -383,6 +397,15 @@ enum SexArg {
 enum MismatchArg {
     Error,
     Warn,
+}
+
+impl MismatchArg {
+    fn mismatch(self) -> Mismatch {
+        match self {
+            Self::Error => Mismatch::Error,
+            Self::Warn => Mismatch::Warn,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -591,6 +614,9 @@ fn run(args: &RunArgs, name: &str, command: Vec<String>) -> Result<()> {
     if args.bacterial && args.analyses.iter().flatten().any(|a| !matches!(a, AnalysisArg::All | AnalysisArg::Snv)) {
         return Err(PlanError::BacterialAnalyses.into());
     }
+    if args.snv_caller == SnvCallerArg::DeepVariant && (args.bacterial || matches!(args.platform, PlatformArg::Ont)) {
+        return Err(PlanError::NotForDeepVariant.into());
+    }
     let requested_sex = if args.bacterial { Some(Sex::NotApplicable) } else { sex_given(args.sex) };
     let ploidy = args.bacterial.then_some(1);
     let mut site = Site::load(&args.config)?;
@@ -766,6 +792,11 @@ fn run(args: &RunArgs, name: &str, command: Vec<String>) -> Result<()> {
                 model.display()
             );
         }
+        if args.snv_caller == SnvCallerArg::DeepVariant {
+            say!(
+                "{name}: warning: --snv-caller deepvariant is not used: no analysis chosen calls SNVs (snv, phase, cnv)"
+            );
+        }
         None
     };
     for warning in model.iter().flat_map(|c| &c.warnings) {
@@ -811,7 +842,7 @@ fn run(args: &RunArgs, name: &str, command: Vec<String>) -> Result<()> {
         merged,
         platform,
         sex: requested_sex.unwrap_or(Sex::Female),
-        model: model.as_ref().map(|c| c.path.clone()),
+        model: model.as_ref().map(|c| c.networks.clone()),
         regions: regions.as_ref().map(|(targets, ..)| targets.clone()),
     };
     let unaligned_reads: Vec<FileRecord> =
@@ -841,12 +872,7 @@ fn run(args: &RunArgs, name: &str, command: Vec<String>) -> Result<()> {
             same_contigs(index, &index_contigs(bonefish, index)?, &site.reference, INDEX_HINT)?;
         }
         let planned = plan::plan(&site, &sample, options(Haplotypes::Untagged), &layout)?;
-        check_resources(
-            &site,
-            &planned,
-            sample.model.as_deref().map(|m| (sample.platform, m)),
-            args.regions.as_deref(),
-        )?;
+        check_resources(&site, &planned, sample.model.as_ref().map(|m| (sample.platform, m)), args.regions.as_deref())?;
         // The sex is read from the aligned reads' index, which a reference of some contigs (a
         // chr20 window) cannot give: known now, not after hours of aligning. After the files are
         // checked, so a file missing is said to be.
@@ -1015,7 +1041,7 @@ fn run(args: &RunArgs, name: &str, command: Vec<String>) -> Result<()> {
             check_resources(
                 &site,
                 &stages,
-                sample.model.as_deref().map(|m| (sample.platform, m)),
+                sample.model.as_ref().map(|m| (sample.platform, m)),
                 args.regions.as_deref(),
             )?;
             tools(&stages)?;
@@ -1091,7 +1117,7 @@ fn run(args: &RunArgs, name: &str, command: Vec<String>) -> Result<()> {
             resources: resources(
                 &site,
                 &stages,
-                sample.model.as_deref().map(|m| (sample.platform, m)),
+                sample.model.as_ref().map(|m| (sample.platform, m)),
                 args.regions.as_deref(),
             )?,
             tools: tools(&stages)?,
@@ -1136,7 +1162,7 @@ fn run(args: &RunArgs, name: &str, command: Vec<String>) -> Result<()> {
         layout.root().display()
     );
     if let Some(choice) = &model {
-        say!("{name}: snv model {} ({}: {})", choice.path.display(), choice.by, choice.reason);
+        say!("{name}: snv model {} ({}: {})", choice.networks.dir().display(), choice.by, choice.reason);
     }
     let stop = match stop {
         Some(stop) => stop,
@@ -1377,7 +1403,7 @@ fn stop_on_signals() -> Result<Arc<AtomicBool>> {
 /// Prints lrpipe-snv's model and why, as `--dry-run` does.
 fn print_model(model: Option<&Choice>) {
     if let Some(choice) = model {
-        println!("# snv model: {} ({}: {})", choice.path.display(), choice.by, choice.reason);
+        println!("# snv model: {} ({}: {})", choice.networks.dir().display(), choice.by, choice.reason);
     }
 }
 
@@ -1409,7 +1435,7 @@ fn print_stages(stages: &[Stage], layout: &Layout, rerun: Rerun) {
 
 fn model_record(choice: &Choice) -> ModelRecord {
     ModelRecord {
-        path: choice.path.clone(),
+        path: choice.networks.dir().to_path_buf(),
         by: choice.by.clone(),
         reason: choice.reason.clone(),
         warnings: choice.warnings.clone(),
@@ -1664,11 +1690,73 @@ fn remove_haplotype_tables(layout: &Layout, stages: &[Stage]) -> Result<()> {
     Ok(())
 }
 
-/// lrpipe-snv's model: `--model` (a name in `[snv] models`, or a directory), else the site's for
-/// the platform, either checked against the reads' header; else the one for the header from
-/// `[snv] models`. Unaligned reads' header is that of their unaligned BAMs, whose read groups
-/// bonefish keeps; FASTQ has none.
+/// What the reads' header says of them: of several files, their read groups together, as the
+/// merged or aligned BAM has them. Unaligned reads' header is that of their unaligned BAMs, whose
+/// read groups bonefish keeps; FASTQ has none.
+struct ReadsHeader {
+    text: String,
+    /// Whether it is that of FASTQ, from the tags of its reads.
+    from_tags: bool,
+    /// Whether they are FASTQ whose reads have no such tags either.
+    headerless: bool,
+}
+
+impl ReadsHeader {
+    fn of(classified: &input::Classified) -> Result<Self> {
+        let mut text = snv_model::text_of(&classified.header).context("writing the reads' header as text")?;
+        let fastq: Vec<&PathBuf> = match &classified.input {
+            Reads::Unaligned(files) if files.iter().all(|(_, f)| *f == Format::Fastq) => {
+                files.iter().map(|(p, _)| p).collect()
+            }
+            _ => Vec::new(),
+        };
+        // dorado's FASTQ names each read's read group, its run and basecall model, in an `RG:Z` tag.
+        let mut from_tags = false;
+        for path in &fastq {
+            for (id, model) in input::fastq_read_groups(path)? {
+                text.push_str(&format!("@RG\tID:{id}\tPL:ONT\tDS:basecall_model={model}\n"));
+                from_tags = true;
+            }
+        }
+        Ok(Self { text, from_tags, headerless: !fastq.is_empty() && !from_tags })
+    }
+}
+
+/// DeepVariant's model, for `--snv-caller deepvariant`: that in the directory `--model`, else the
+/// site's; an error if the reads' header says they are not PacBio HiFi's.
+fn deepvariant_model(args: &RunArgs, site: &Site, classified: &input::Classified) -> Result<Choice> {
+    if matches!(site.snv.device.parse(), Ok(snv_infer::InferenceDevice::Metal)) {
+        bail!(
+            "the site configuration's [snv] device = {:?}: --snv-caller deepvariant runs on the CPU or a CUDA GPU",
+            site.snv.device
+        );
+    }
+    let (dir, by) = match (&args.model, &site.snv.deepvariant_model) {
+        (Some(model), _) => (absolute(model)?, "--model"),
+        (None, Some(model)) => (model.clone(), "snv.deepvariant_model"),
+        (None, None) => bail!(
+            "--snv-caller deepvariant needs the PacBio model of DeepVariant 1.10.0 (models/pacbio of its image): give \
+             its directory as [snv] deepvariant_model in the site configuration, or as --model"
+        ),
+    };
+    let small = site.snv.deepvariant_small_model.as_deref();
+    let model = DeepVariantModel::find(&dir, small, "[snv] deepvariant_small_model in the site configuration")
+        .with_context(|| format!("the snv model given by {by}"))?;
+    if let Reads::Unaligned(_) = classified.input {
+        // A file cut short stops the run now, not after hours of aligning.
+        snv_infer::SmallModel::load(model.small())?;
+        snv_infer::CpuImageModel::load(model.dir())?;
+    }
+    Ok(snv_model::deepvariant(&ReadsHeader::of(classified)?.text, model, by.into(), args.model_mismatch.mismatch())?)
+}
+
+/// lrpipe-snv's model: DeepVariant's if that is asked for; else the Clair3 model `--model` (a name
+/// in `[snv] models`, or a directory), else the site's for the platform, either checked against the
+/// reads' header; else the one for the header from `[snv] models`.
 fn snv_model(args: &RunArgs, site: &Site, platform: Platform, classified: &input::Classified) -> Result<Choice> {
+    if args.snv_caller == SnvCallerArg::DeepVariant {
+        return deepvariant_model(args, site, classified);
+    }
     let configured = match platform {
         Platform::Hifi => &site.snv.hifi_model,
         Platform::Ont => &site.snv.ont_model,
@@ -1689,27 +1777,8 @@ fn snv_model(args: &RunArgs, site: &Site, platform: Platform, classified: &input
             configured.as_ref().map(|path| Given { path: path.clone(), by: format!("snv.{}_model", platform.as_str()) })
         }
     };
-    // Of several files, their read groups together, as the merged or aligned BAM has them.
-    let mut header = snv_model::text_of(&classified.header).context("writing the reads' header as text")?;
-    let fastq: Vec<&PathBuf> = match &classified.input {
-        Reads::Unaligned(files) if files.iter().all(|(_, f)| *f == Format::Fastq) => {
-            files.iter().map(|(p, _)| p).collect()
-        }
-        _ => Vec::new(),
-    };
-    // dorado's FASTQ names each read's read group, its run and basecall model, in an `RG:Z` tag.
-    let mut from_tags = false;
-    for path in &fastq {
-        for (id, model) in input::fastq_read_groups(path)? {
-            header.push_str(&format!("@RG\tID:{id}\tPL:ONT\tDS:basecall_model={model}\n"));
-            from_tags = true;
-        }
-    }
-    let headerless = !fastq.is_empty() && !from_tags;
-    let mismatch = match args.model_mismatch {
-        MismatchArg::Error => Mismatch::Error,
-        MismatchArg::Warn => Mismatch::Warn,
-    };
+    let ReadsHeader { text: header, from_tags, headerless } = ReadsHeader::of(classified)?;
+    let mismatch = args.model_mismatch.mismatch();
     let request = Request { platform, given, models: site.snv.models.as_deref(), mismatch, fastq: headerless };
     let mut choice = snv_model::choose(&header, &request).map_err(|e| match e {
         ModelError::Unknown { platform, .. } if headerless => anyhow::anyhow!(
@@ -1722,7 +1791,7 @@ fn snv_model(args: &RunArgs, site: &Site, platform: Platform, classified: &input
     if from_tags {
         choice.reason.push_str(" (the FASTQ's header as its reads' RG:Z tags give it)");
     }
-    checks::model(&choice.path, &choice.by, site.snv.models.as_deref())?;
+    checks::model(choice.networks.dir(), &choice.by, site.snv.models.as_deref())?;
     Ok(choice)
 }
 
@@ -1794,9 +1863,14 @@ fn shown<T>(
     }
 }
 
-/// lrpipe-snv's model as the display names it: its directory's name.
+/// lrpipe-snv's model as the display names it: its directory's name, after DeepVariant's own.
 fn model_name(choice: &Choice) -> String {
-    choice.path.file_name().map_or_else(|| choice.path.display().to_string(), |n| n.to_string_lossy().into_owned())
+    let dir = choice.networks.dir();
+    let name = dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned());
+    match choice.networks {
+        Networks::Clair3(_) => name,
+        Networks::DeepVariant(_) => format!("DeepVariant {name}"),
+    }
 }
 
 /// `n` of `noun`, plural but for one: "1 thread", "4 threads".
@@ -1918,7 +1992,7 @@ fn record(role: &str, path: &Path) -> Result<FileRecord> {
 fn resources(
     site: &Site,
     stages: &[Stage],
-    model: Option<(Platform, &Path)>,
+    model: Option<(Platform, &Networks)>,
     regions: Option<&Path>,
 ) -> Result<BTreeMap<String, FileRecord>> {
     let read = |path: &Path| stages.iter().any(|s| s.inputs.iter().any(|i| i == path));
@@ -1950,11 +2024,11 @@ fn resources(
         }
         out.insert(role.to_owned(), record(&named, path)?);
     }
-    if let Some((platform, dir)) = model.filter(|(_, dir)| read(&snv_model::network(dir, "pileup"))) {
-        let role = format!("{}_model", platform.as_str());
-        out.insert(role.clone(), record(&role, &snv_model::network(dir, "pileup"))?);
-        let full_alignment = snv_model::network(dir, "full_alignment");
-        out.insert(format!("{role}_full_alignment"), record(&role, &full_alignment)?);
+    for (role, file) in model.iter().flat_map(|(platform, networks)| networks.files(*platform)) {
+        if read(&file) {
+            let file = record(&role, &file)?;
+            out.insert(role, file);
+        }
     }
     Ok(out)
 }
@@ -1964,7 +2038,7 @@ fn resources(
 fn check_resources(
     site: &Site,
     stages: &[Stage],
-    model: Option<(Platform, &Path)>,
+    model: Option<(Platform, &Networks)>,
     regions: Option<&Path>,
 ) -> Result<()> {
     let mut checked = site.clone();
