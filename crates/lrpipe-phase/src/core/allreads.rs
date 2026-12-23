@@ -18,8 +18,9 @@ use rayon::prelude::*;
 
 use super::read::{ALT_ALLELE, REF_ALLELE, ReadSet};
 
-/// How [`solve`] searches and what it trusts. The numbers in the constants' reasons are errors
-/// (switches) against the known phasing of a genome at about 60x HiFi, chromosomes 20 to 22.
+/// How [`solve`] searches and what it trusts. The reasons given for the numbers are measurements
+/// on chromosomes 20 to 22 of a genome with known phasing, HiFi at about 60x, with the alleles
+/// `--accuracy` reads.
 #[derive(Clone, Debug)]
 pub struct Settings {
     /// Partial solutions kept at a variant.
@@ -44,17 +45,18 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            // Any beam from 8 to 512 and margin from 10 to 100 give the same errors within two.
+            // From 8 and 20 to 512 and 100 the errors are the same.
             beam: 32,
             margin: 20.0,
-            // One round trusts false calls: Hamming distance 1,221 against 69 with two. More
-            // rounds change nothing beyond chance and cost time.
+            // One round trusts false calls: 27 switch errors where two make 12 (Hamming distance
+            // 1,264 against 123). A third changes them by one.
             rounds: 2,
-            // From 0.001 to 0.05 the errors stay the same; two reads are what one read of each
-            // copy says.
+            // From 0.001 to 0.05 the errors are the same within one. Two reads are as much as one
+            // read of each copy says; half a read gives the same errors within one, eight reads
+            // three more, since they outvote the few reads of a weak link.
             site_error: 0.01,
             site_error_reads: 2.0,
-            // From 1e-6 to 1e-2 the errors stay the same within one.
+            // From 1e-6 to 1e-2 the errors are the same.
             misplaced: 1e-3,
             // A link that is wrong with a probability above 1/4 is not made: a wrong one counts
             // as much as three right ones, since it puts all variants beyond it on the wrong
