@@ -138,3 +138,62 @@ pub fn is_sure(candidate: &Candidate, set: AlleleSet, probabilities: &[f32; 3]) 
     let min_quality = if candidate.is_substitution(set) { MIN_QUALITY } else { MIN_QUALITY_INDEL };
     bounded_phred_below(most, MAX_CONFIDENCE) >= min_quality
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alleles::tests::candidates;
+    use crate::phasing::tests::{INTERVAL, two_haplotypes};
+    use crate::reads::tests::contig;
+
+    #[test]
+    fn features_tell_the_reads_by_allele_and_haplotype() {
+        let contig = contig(500);
+        let reads = two_haplotypes(&contig, &[200, 250]);
+        let reads = reads.of_partition(0);
+        let candidates = candidates(INTERVAL, &reads, &contig);
+        let set = AlleleSet::all(1).next().expect("one allele");
+        let mut features = Vec::new();
+        Encoder::new(&candidates[0], Some(&[2, 1, 2, 1, 2, 1])).write(set, &mut features);
+        assert_eq!(features.len(), FEATURES);
+
+        let (whole, rest) = features.split_at(TALLIED);
+        // Reads of the reference and the alternate allele, both, and all; the alternate's share of
+        // all and of both; the mapping and base qualities of each; the shares on the reverse strand.
+        assert_eq!(whole, [3.0, 3.0, 6.0, 6.0, 50.0, 50.0, 60.0, 60.0, 40.0, 40.0, 33.0, 0.0]);
+        let (alleles, rest) = rest.split_at(ALLELES);
+        assert_eq!(alleles, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let (context, haplotypes) = rest.split_at(2 * CONTEXT + 1);
+        // At a candidate DeepVariant counts the reads of the reference among those that differ too.
+        let expected: Vec<f32> = (0..=2 * CONTEXT).map(|i| if i == CONTEXT { 66.0 } else { 0.0 }).collect();
+        assert_eq!(context, expected);
+        let of_none = [0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let of_first = [3.0, 0.0, 3.0, 6.0, 0.0, 0.0, 60.0, 0.0, 40.0, 0.0, 33.0, 0.0];
+        let of_second = [0.0, 3.0, 3.0, 6.0, 50.0, 100.0, 0.0, 60.0, 0.0, 40.0, 0.0, 0.0];
+        assert_eq!(haplotypes, [of_none, of_first, of_second].concat());
+
+        let mut features = Vec::new();
+        Encoder::new(&candidates[0], None).write(set, &mut features);
+        assert_eq!(features[TALLIED + ALLELES + 2 * CONTEXT + 1..][..TALLIED], *whole);
+    }
+
+    #[test]
+    fn insertions_and_deletions_need_a_surer_answer() {
+        let candidate = |alternate: &[u8]| Candidate {
+            start: 9,
+            reference: b"A".to_vec(),
+            alternates: vec![alternate.to_vec()],
+            depth: 0,
+            allele_depths: Vec::new(),
+            support: Vec::new(),
+            context_before: 0,
+            context: Vec::new(),
+        };
+        let set = AlleleSet::all(1).next().expect("one allele");
+        let kept = [0.98, 0.99, 0.995, 1.0].map(|most: f32| {
+            let probabilities = [1.0 - most, most, 0.0];
+            [&b"C"[..], b"AC"].map(|alternate| is_sure(&candidate(alternate), set, &probabilities))
+        });
+        assert_eq!(kept, [[false, false], [true, false], [true, true], [true, true]]);
+    }
+}

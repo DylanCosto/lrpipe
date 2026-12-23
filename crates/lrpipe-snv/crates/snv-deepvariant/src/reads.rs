@@ -181,6 +181,13 @@ impl Reads {
     ///
     /// If the reads cannot be read, or one has no base qualities.
     pub fn load(&mut self, source: &mut IndexedReads, contig: &str, partitions: &[Interval]) -> io::Result<()> {
+        self.start(partitions);
+        let [Some(first), Some(last)] = [partitions.first(), partitions.last()] else { return Ok(()) };
+        source.query(contig, i64::from(first.start), i64::from(last.end), |record| self.push(record))
+    }
+
+    /// Leaves no reads, and expects those of `partitions`.
+    fn start(&mut self, partitions: &[Interval]) {
         self.partitions.clear();
         self.partitions.extend(partitions.iter().map(|&partition| Sample::new(partition)));
         self.reads.clear();
@@ -190,8 +197,6 @@ impl Reads {
         }
         self.ops.clear();
         self.names.clear();
-        let [Some(first), Some(last)] = [partitions.first(), partitions.last()] else { return Ok(()) };
-        source.query(contig, i64::from(first.start), i64::from(last.end), |record| self.push(record))
     }
 
     fn push(&mut self, record: &bam::Record) -> io::Result<()> {
@@ -395,5 +400,194 @@ impl<'a> PartitionReads<'a> {
     #[must_use]
     pub fn last_named(&self, i: usize) -> usize {
         self.last_named.as_ref().map_or(i, |last| last[i] as usize)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A contig of `len` bases, no stretch of which is like another.
+    pub(crate) fn contig(len: usize) -> Vec<u8> {
+        let mut state = 7_u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            b"ACGT"[(state >> 16) as usize % 4]
+        };
+        (0..len).map(|_| next()).collect()
+    }
+
+    /// An alignment to make a BAM record of.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Made {
+        pub(crate) name: String,
+        pub(crate) start: u32,
+        pub(crate) flags: u16,
+        pub(crate) mapping_quality: u8,
+        /// The operations' lengths and letters.
+        cigar: Vec<(u32, char)>,
+        seq: Vec<u8>,
+        qual: Vec<u8>,
+    }
+
+    impl Made {
+        /// A read called `name` that has `contig`'s bases where `cigar` aligns it, from `start` on,
+        /// and Ts where it has others, all of quality 40.
+        pub(crate) fn along(contig: &[u8], name: &str, start: u32, cigar: &str) -> Self {
+            let (mut ops, mut seq, mut at) = (Vec::new(), Vec::new(), start as usize);
+            for op in cigar.split_inclusive(|c: char| c.is_ascii_alphabetic() || c == '=') {
+                let (len, letter) = op.split_at(op.len() - 1);
+                let len: usize = len.parse().expect("a length");
+                match letter {
+                    "M" | "=" | "X" => seq.extend_from_slice(&contig[at..at + len]),
+                    "I" | "S" => seq.resize(seq.len() + len, b'T'),
+                    _ => {}
+                }
+                at += if matches!(letter, "M" | "=" | "X" | "D" | "N") { len } else { 0 };
+                ops.push((len as u32, letter.chars().next().expect("a letter")));
+            }
+            let qual = vec![40; seq.len()];
+            Self { name: name.to_owned(), start, flags: 0, mapping_quality: 60, cigar: ops, seq, qual }
+        }
+
+        /// The same, with `base` of the given quality `offset` bases into it.
+        pub(crate) fn with(mut self, offset: usize, base: u8, quality: u8) -> Self {
+            (self.seq[offset], self.qual[offset]) = (base, quality);
+            self
+        }
+
+        /// Its BAM record, on the first contig of a header.
+        fn record(&self) -> bam::Record {
+            let code = |base: u8| BASES[..16].iter().position(|pair| pair[1] == base).expect("a base") as u8;
+            let mut bytes = Vec::new();
+            bytes.extend(0_i32.to_le_bytes());
+            bytes.extend((self.start as i32).to_le_bytes());
+            bytes.extend([self.name.len() as u8 + 1, self.mapping_quality]);
+            bytes.extend(0_u16.to_le_bytes());
+            bytes.extend((self.cigar.len() as u16).to_le_bytes());
+            bytes.extend(self.flags.to_le_bytes());
+            bytes.extend((self.seq.len() as u32).to_le_bytes());
+            // The mate's contig and position, and the template's length.
+            bytes.extend([-1_i32, -1, 0].map(i32::to_le_bytes).as_flattened());
+            bytes.extend(self.name.as_bytes());
+            bytes.push(0);
+            for &(len, letter) in &self.cigar {
+                let kind = "MIDNSHP=X".find(letter).expect("an operation") as u32;
+                bytes.extend((len << 4 | kind).to_le_bytes());
+            }
+            bytes.extend(self.seq.chunks(2).map(|pair| code(pair[0]) << 4 | pair.get(1).map_or(0, |&base| code(base))));
+            bytes.extend(&self.qual);
+            bam::Record::try_from(bytes).expect("a BAM record")
+        }
+    }
+
+    /// The reads `made`, in this order, as [`Reads::load`] would have them for `partitions`.
+    pub(crate) fn load(partitions: &[Interval], made: &[Made]) -> Reads {
+        let mut reads = Reads::default();
+        reads.start(partitions);
+        made.iter().for_each(|made| reads.push(&made.record()).expect("a read"));
+        reads
+    }
+
+    fn names<'a>(reads: &PartitionReads<'a>) -> Vec<&'a str> {
+        reads.iter().map(|read| std::str::from_utf8(read.name).expect("text")).collect()
+    }
+
+    #[test]
+    fn a_read_is_as_its_record_has_it() {
+        use OpKind::{Deletion, HardClip, Insertion, Match, SoftClip};
+        let contig = contig(100);
+        let mut made = Made::along(&contig, "one", 10, "3H2S3=1X4M2I5M1D6M").with(3, b'N', 7);
+        made.flags = 0x10 | 0x800;
+        made.mapping_quality = 3;
+        let reads = load(&[Interval { start: 0, end: 100 }], &[made]);
+        let reads = reads.of_partition(0);
+        assert_eq!(reads.len(), 1);
+        let read = reads.get(0);
+        assert_eq!((read.start, read.end), (10, 30));
+        assert_eq!((read.name, read.number, read.mapping_quality), (&b"one"[..], 0, 3));
+        assert!(read.reverse && read.supplementary);
+        let ops: Vec<_> = read.ops.iter().map(|op| (op.kind, op.len)).collect();
+        let expected =
+            [(HardClip, 3), (SoftClip, 2), (Match, 8), (Insertion, 2), (Match, 5), (Deletion, 1), (Match, 6)];
+        assert_eq!(ops, expected);
+        let aligned = |from: usize, to: usize| &contig[from..to];
+        let seq =
+            [b"TT", aligned(10, 11), b"N", aligned(12, 18), b"TT", aligned(18, 23), aligned(24, 30)] as [&[u8]; 7];
+        let seq = seq.concat();
+        assert_eq!(read.seq, seq);
+        assert_eq!((read.qual.len(), read.qual[3]), (seq.len(), 7));
+    }
+
+    #[test]
+    fn reads_that_cannot_be_used_are_left_out() {
+        let contig = contig(100);
+        let read = |name: &str, flags: u16, mapping_quality: u8| {
+            let mut made = Made::along(&contig, name, 20, "50M");
+            (made.flags, made.mapping_quality) = (flags, mapping_quality);
+            made
+        };
+        let made = [
+            read("unmapped", 0x4, 60),
+            read("secondary", 0x100, 60),
+            read("failed", 0x200, 60),
+            read("duplicate", 0x400, 60),
+            read("anywhere", 0, 0),
+            read("split", 0x800, 1),
+            read("good", 0, 60),
+        ];
+        let partitions = [(0, 20), (20, 60), (60, 70), (70, 100)].map(|(start, end)| Interval { start, end });
+        let reads = load(&partitions, &made);
+        let names: Vec<_> = (0..4).map(|i| names(&reads.of_partition(i))).collect();
+        assert_eq!(names, [vec![], vec!["split", "good"], vec!["split", "good"], vec![]]);
+    }
+
+    #[test]
+    fn a_read_without_qualities_is_refused() {
+        let mut made = Made::along(&contig(100), "bare", 20, "50M");
+        made.qual.fill(0xff);
+        let mut reads = Reads::default();
+        reads.start(&[Interval { start: 0, end: 100 }]);
+        let error = reads.push(&made.record()).expect_err("no qualities").to_string();
+        assert_eq!(error, "read bare has no base qualities, which DeepVariant's models need");
+    }
+
+    #[test]
+    fn alignments_of_one_read_count_as_the_last() {
+        let contig = contig(100);
+        let made = ["a", "b", "a", "c", "a"].map(|name| Made::along(&contig, name, 20, "50M"));
+        let reads = load(&[Interval { start: 0, end: 100 }], &made);
+        let reads = reads.of_partition(0);
+        assert!(reads.has_shared_names());
+        assert_eq!((0..5).map(|i| reads.last_named(i)).collect::<Vec<_>>(), [4, 1, 4, 3, 4]);
+        let reads = load(&[Interval { start: 0, end: 100 }], &made[..2]);
+        assert!(!reads.of_partition(0).has_shared_names());
+    }
+
+    #[test]
+    fn a_crowded_partition_keeps_a_sample() {
+        let contig = contig(300);
+        let mut made: Vec<Made> =
+            (0..2_000).map(|i| Made::along(&contig, &i.to_string(), 10 + i / 50, "50M")).collect();
+        made.extend((2_000..2_003).map(|i| Made::along(&contig, &i.to_string(), 80, "50M")));
+        let partitions = [(0, 100), (100, 200)].map(|(start, end)| Interval { start, end });
+        let reads = load(&partitions, &made);
+
+        // What is drawn from a list of all: each read after the first 1,500 takes the place of one
+        // of them if the number drawn for it is one's place.
+        let mut expected: Vec<usize> = (0..MAX_READS).collect();
+        let mut random = NumpyRandom::new(SAMPLE_SEED);
+        for i in MAX_READS..made.len() {
+            if let Some(kept) = expected.get_mut(random.below(i as u32 + 1) as usize) {
+                *kept = i;
+            }
+        }
+        let crowded = reads.of_partition(0);
+        assert_eq!(names(&crowded), expected.iter().map(usize::to_string).collect::<Vec<_>>());
+        for (read, &i) in crowded.iter().zip(&expected) {
+            assert_eq!((read.start, read.seq), (made[i].start, &made[i].seq[..]));
+        }
+        assert_eq!(names(&reads.of_partition(1)), ["2000", "2001", "2002"]);
+        assert!(reads.reads.len() < made.len(), "reads that are not drawn are not kept");
     }
 }

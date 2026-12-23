@@ -507,3 +507,110 @@ fn write_row(out: &mut [u8], pixels: &[Pixel; WIDTH], support: u8, first: &[u8; 
         [out[8], out[9]] = [first, second];
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alleles::tests::{candidates, other};
+    use crate::phasing::tests::{INTERVAL, two_haplotypes};
+    use crate::reads::tests::{Made, contig, load};
+
+    /// The pixels of row `row` of the only image in `drawn`.
+    fn row(drawn: &Drawn, row: usize) -> &[[u8; CHANNELS]] {
+        assert_eq!(drawn.rows.len(), 1, "one image");
+        assert_eq!(drawn.pixels.len(), usize::from(drawn.rows[0]) * ROW_BYTES);
+        drawn.pixels[row * ROW_BYTES..][..ROW_BYTES].as_chunks().0
+    }
+
+    /// The image of the only allele of `candidate`.
+    fn image(images: &mut Images<'_>, candidate: &Candidate) -> Drawn {
+        let mut drawn = Drawn::default();
+        images.draw(candidate, &AlleleSet::all(1).collect::<Vec<_>>(), &mut drawn);
+        drawn
+    }
+
+    #[test]
+    fn an_image_shows_the_reference_and_then_the_reads_by_haplotype() {
+        let contig = contig(500);
+        let reads = two_haplotypes(&contig, &[200, 250]);
+        let reads = reads.of_partition(0);
+        let phases = [2, 1, 2, 1, 2, 1];
+        let candidates = candidates(INTERVAL, &reads, &contig);
+        let drawn = image(&mut Images::new(&reads, Some(&phases), &contig), &candidates[0]);
+        assert_eq!(drawn.rows, [5 + 6], "no row for a read that is not there");
+
+        // The candidate at 200 is in column 73, that at 250 in column 123.
+        let base = |column: usize| BASE[usize::from(contig[200 - 73 + column])];
+        for shown in 0..5 {
+            for (column, pixel) in row(&drawn, shown).iter().enumerate() {
+                assert_eq!(*pixel, [base(column), 254, 254, 70, 152, 50, 0, 0, 0, 0], "column {column}");
+            }
+        }
+        // The second, fourth and sixth read, then the first, third and fifth, with the allele.
+        for (shown, (strand, support, phase)) in
+            [(70, 152, 127), (240, 152, 127), (70, 152, 127), (70, 254, 254), (70, 254, 254), (70, 254, 254)]
+                .into_iter()
+                .enumerate()
+        {
+            for (column, pixel) in row(&drawn, 5 + shown).iter().enumerate() {
+                let differs = phase == 254 && [73, 123].contains(&column);
+                let base = if differs { BASE[usize::from(other(contig[200 - 73 + column]))] } else { base(column) };
+                let expected = [base, 254, 254, strand, support, if differs { 254 } else { 50 }, phase, 152, 0, 0];
+                assert_eq!(*pixel, expected, "read {shown}, column {column}");
+            }
+        }
+    }
+
+    #[test]
+    fn beside_an_insertion_reads_are_compared_with_its_haplotype() {
+        let contig = contig(500);
+        let cigar = |i: usize| if i.is_multiple_of(2) { "101M2I197M" } else { "300M" };
+        let made: Vec<Made> = (0..6).map(|i| Made::along(&contig, &format!("r{i}"), 100, cigar(i))).collect();
+        let reads = load(&[INTERVAL], &made);
+        let reads = reads.of_partition(0);
+        let candidates = candidates(INTERVAL, &reads, &contig);
+        assert_eq!((candidates.len(), candidates[0].start, candidates[0].alternates[0].len()), (1, 200, 3));
+        let drawn = image(&mut Images::new(&reads, None, &contig), &candidates[0]);
+        assert_eq!(drawn.rows, [5 + 6]);
+        let beside = |shown: usize| row(&drawn, shown).iter().map(|pixel| [pixel[8], pixel[9]]).collect::<Vec<_>>();
+        assert_eq!(beside(0), [[SAME; 2]; WIDTH], "the only allele stands for the second too");
+        for i in 0..6 {
+            let differs = beside(5 + i).iter().any(|&[first, _]| first == DIFFERENT);
+            assert_eq!(differs, !i.is_multiple_of(2), "read {i}");
+        }
+        // The inserted bases take one column, that of the base before them.
+        assert_eq!(row(&drawn, 5)[73][..2], [0, 254]);
+    }
+
+    #[test]
+    fn an_image_has_room_for_95_reads() {
+        let contig = contig(500);
+        let read = |i: usize| {
+            let made = Made::along(&contig, &format!("r{i:03}"), 100, "300M");
+            if i.is_multiple_of(2) { made.with(100, other(contig[200]), 40) } else { made }
+        };
+        for (count, rows) in [(94, 99), (95, 100), (240, 100)] {
+            let reads = load(&[INTERVAL], &(0..count).map(read).collect::<Vec<_>>());
+            let reads = reads.of_partition(0);
+            let candidates = candidates(INTERVAL, &reads, &contig);
+            let drawn = image(&mut Images::new(&reads, None, &contig), &candidates[0]);
+            assert_eq!(drawn.rows, [rows], "{count} reads");
+        }
+    }
+
+    #[test]
+    fn a_read_of_low_quality_at_the_candidate_is_not_shown() {
+        let contig = contig(500);
+        let read = |i: usize| {
+            let made = Made::along(&contig, &format!("r{i}"), 100, "300M");
+            if i < 2 { made.with(100, other(contig[200]), 40) } else { made }
+        };
+        let mut made: Vec<Made> = (0..5).map(read).collect();
+        made[4] = read(4).with(100, contig[200], 9);
+        let reads = load(&[INTERVAL], &made);
+        let reads = reads.of_partition(0);
+        let candidates = candidates(INTERVAL, &reads, &contig);
+        let drawn = image(&mut Images::new(&reads, None, &contig), &candidates[0]);
+        assert_eq!(drawn.rows, [5 + 4]);
+    }
+}

@@ -383,3 +383,52 @@ impl Path {
         Some(AllelePhases { phases, starts_block: vertices.last()?.starts_block })
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::alleles::tests::{candidates, other};
+    use crate::reads::Reads;
+    use crate::reads::tests::{Made, contig, load};
+    use crate::regions::Interval;
+
+    pub(crate) const INTERVAL: Interval = Interval { start: 0, end: 500 };
+
+    /// Six reads from 100 to 400 of a contig, of which the first, third and fifth have other bases
+    /// at `sites`. The fourth is on the reverse strand.
+    pub(crate) fn two_haplotypes(contig: &[u8], sites: &[usize]) -> Reads {
+        let read = |i: usize| {
+            let mut made = Made::along(contig, &format!("r{i}"), 100, "300M");
+            made.flags = if i == 3 { 0x10 } else { 0 };
+            if i.is_multiple_of(2) {
+                made = sites.iter().fold(made, |made, &site| made.with(site - 100, other(contig[site]), 40));
+            }
+            made
+        };
+        load(&[INTERVAL], &(0..6).map(read).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn reads_that_show_the_same_alleles_are_of_one_haplotype() {
+        let contig = contig(500);
+        let reads = two_haplotypes(&contig, &[200, 250]);
+        let reads = reads.of_partition(0);
+        let candidates = candidates(INTERVAL, &reads, &contig);
+        assert_eq!(candidates.iter().map(|c| c.start).collect::<Vec<_>>(), [200, 250]);
+        let Phasing { reads, candidates } = phase(&candidates, &reads).expect("few candidates");
+        assert_eq!(reads, [2, 1, 2, 1, 2, 1]);
+        let expected = [true, false].map(|starts_block| AllelePhases { phases: vec![1, 2], starts_block });
+        assert_eq!(candidates, expected);
+    }
+
+    #[test]
+    fn one_candidate_alone_is_not_phased() {
+        let contig = contig(500);
+        let reads = two_haplotypes(&contig, &[200]);
+        let reads = reads.of_partition(0);
+        let Phasing { reads, candidates } =
+            phase(&candidates(INTERVAL, &reads, &contig), &reads).expect("few candidates");
+        assert_eq!(reads, [0; 6]);
+        assert_eq!(candidates, [AllelePhases { phases: vec![0, 0], starts_block: false }]);
+    }
+}

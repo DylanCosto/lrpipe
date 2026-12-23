@@ -592,3 +592,82 @@ impl Allele {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::reads::tests::{Made, contig, load};
+
+    /// The candidates that `reads` show in `interval`.
+    pub(crate) fn candidates(interval: Interval, reads: &PartitionReads<'_>, contig: &[u8]) -> Vec<Candidate> {
+        let mut counts = AlleleCounts::default();
+        counts.count(interval, reads, contig);
+        counts.candidates(reads, contig)
+    }
+
+    /// A base other than `base`.
+    pub(crate) fn other(base: u8) -> u8 {
+        if base == b'A' { b'G' } else { b'A' }
+    }
+
+    #[test]
+    fn a_candidate_has_an_allele_that_two_reads_show_well() {
+        let contig = contig(300);
+        let interval = Interval { start: 0, end: 300 };
+        let alternate = other(contig[150]);
+        let read = |i: usize| Made::along(&contig, &i.to_string(), 50, "200M");
+        let mut made: Vec<Made> = (0..10).map(read).collect();
+        made[2] = read(2).with(100, alternate, 40);
+        made[5] = read(5).with(100, alternate, 9);
+        // Another base in one read alone, and the same base as the reference of low quality.
+        made[7] = read(7).with(120, other(contig[170]), 40).with(100, contig[150], 3);
+        assert!(candidates(interval, &load(&[interval], &made).of_partition(0), &contig).is_empty());
+
+        made[4] = read(4).with(100, alternate, 30);
+        let found = candidates(interval, &load(&[interval], &made).of_partition(0), &contig);
+        let [candidate] = &found[..] else { panic!("{} candidates", found.len()) };
+        assert_eq!((candidate.start, candidate.end()), (150, 151));
+        assert_eq!((&candidate.reference[..], &candidate.alternates[..]), (&contig[150..151], &[vec![alternate]][..]));
+        assert_eq!((candidate.depth, &candidate.allele_depths[..]), (8, &[6, 2][..]));
+        assert!(candidate.is_substitution(AlleleSet::all(1).next().expect("one allele")));
+        // Every read, those of low quality too.
+        let shown = |allele: Supports, low_quality: bool| {
+            let is_shown = |s: &&Support| (s.allele, s.low_quality) == (allele, low_quality);
+            let mut reads: Vec<u32> = candidate.support.iter().filter(is_shown).map(|s| s.read).collect();
+            reads.sort_unstable();
+            reads
+        };
+        assert_eq!(shown(Supports::Reference, false), [0, 1, 3, 6, 8, 9]);
+        assert_eq!(shown(Supports::Reference, true), [7]);
+        assert_eq!(shown(Supports::Alternate(0), false), [2, 4]);
+        assert_eq!(shown(Supports::Alternate(0), true), [5]);
+        assert_eq!((usize::from(candidate.context_before), candidate.context.len()), (CONTEXT, 2 * CONTEXT + 1));
+        // One of ten reads shows something else 20 bases on.
+        assert_eq!(candidate.context[CONTEXT + 20], 10);
+    }
+
+    #[test]
+    fn alleles_of_different_lengths_are_written_against_one_reference() {
+        let contig = contig(300);
+        let interval = Interval { start: 100, end: 200 };
+        let cigars = ["200M", "101M2D97M", "101M1I99M"];
+        let made: Vec<Made> =
+            (0..9).map(|i| Made::along(&contig, &i.to_string(), 50, cigars[i as usize % 3])).collect();
+        let found = candidates(interval, &load(&[interval], &made).of_partition(0), &contig);
+        let [candidate] = &found[..] else { panic!("{} candidates", found.len()) };
+        assert_eq!((candidate.start, &candidate.reference[..]), (150, &contig[150..153]));
+        let [base, rest @ ..] = &contig[150..153] else { unreachable!("three bases") };
+        let inserted = [&[*base, b'T'], rest].concat();
+        assert_eq!(candidate.alternates, [vec![*base], inserted]);
+        assert_eq!((candidate.depth, &candidate.allele_depths[..]), (9, &[3, 3, 3][..]));
+        assert!(!candidate.is_substitution(AlleleSet::all(2).next().expect("two alleles")));
+    }
+
+    #[test]
+    fn sets_are_each_allele_and_each_pair() {
+        let all: Vec<Vec<u8>> = AlleleSet::all(3).map(|set| set.alleles().collect()).collect();
+        assert_eq!(all, [vec![0], vec![1], vec![2], vec![0, 1], vec![0, 2], vec![1, 2]]);
+        let pair = AlleleSet::all(3).nth(4).expect("six sets");
+        assert_eq!([0, 1, 2].map(|allele| pair.contains(allele)), [true, false, true]);
+    }
+}
