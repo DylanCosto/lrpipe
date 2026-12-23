@@ -15,6 +15,7 @@ pub mod hapcut2vcf;
 pub mod haplotag;
 pub mod haplotagphase;
 pub mod hts;
+pub mod local;
 pub mod memory;
 pub mod merge;
 pub mod pedigree;
