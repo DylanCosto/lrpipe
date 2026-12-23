@@ -27,7 +27,7 @@ use files::{Files, GVCF, PHASED, TO_PHASE, VCF, deliver};
 pub use model::DeepVariantModel;
 
 /// The share of a run that is calling, if the calls are phased after it.
-const CALLING: f64 = 0.85;
+const CALLING: f64 = 0.6;
 
 /// Calls the variants `args` ask for.
 ///
