@@ -16,6 +16,7 @@
 //! no faster arithmetic on the GPU: [`Precision::Mixed`](crate::Precision::Mixed) is the CPU's.
 
 mod full_alignment;
+mod inception;
 mod pileup;
 #[cfg(test)]
 mod tests;
@@ -30,8 +31,10 @@ use cudarc::nvrtc::{CompileOptions, Ptx};
 
 use crate::Error;
 use crate::cpu::{Conv, Dense};
+use crate::inception::{Layer, Outputs};
 
 pub use full_alignment::GpuFullAlignmentModel;
+pub use inception::GpuImageModel;
 pub use pileup::GpuPileupModel;
 
 const SOURCE: &str = include_str!("gpu/kernels.cu");
@@ -172,6 +175,7 @@ struct Kernels {
     gemm_64x32: CudaFunction,
     conv_128x128: CudaFunction,
     conv_128x64: CudaFunction,
+    conv_image_128x64: CudaFunction,
     gemm_tf32_128x128: CudaFunction,
     gemm_tf32_128x64: CudaFunction,
     conv_tf32_128x128: CudaFunction,
@@ -181,6 +185,8 @@ struct Kernels {
     int8_to_float: CudaFunction,
     int32_to_float: CudaFunction,
     pyramid_pool: CudaFunction,
+    pool_3x3: CudaFunction,
+    mean_positions: CudaFunction,
     softmax_rows: CudaFunction,
 }
 
@@ -269,6 +275,7 @@ impl Gpu {
             gemm_64x32: f("gemm_64x32")?,
             conv_128x128: f("conv_128x128")?,
             conv_128x64: f("conv_128x64")?,
+            conv_image_128x64: f("conv_image_128x64")?,
             gemm_tf32_128x128: f("gemm_tf32_128x128")?,
             gemm_tf32_128x64: f("gemm_tf32_128x64")?,
             conv_tf32_128x128: f("conv_tf32_128x128")?,
@@ -278,6 +285,8 @@ impl Gpu {
             int8_to_float: f("int8_to_float")?,
             int32_to_float: f("int32_to_float")?,
             pyramid_pool: f("pyramid_pool")?,
+            pool_3x3: f("pool_3x3")?,
+            mean_positions: f("mean_positions")?,
             softmax_rows: f("softmax_rows")?,
         };
         let sms = ctx
@@ -369,38 +378,39 @@ impl Gpu {
         Ok(())
     }
 
-    /// `conv` over `images` maps of `height x width` at `input`, into `out`, then `residual` and
-    /// ReLU. Returns the output size.
+    /// `conv` over `images` maps of `height x width` at `input`, into `out`, whose rows are `ldc`
+    /// apart, then `residual` and ReLU. Returns the output size.
     fn conv(
         &self,
         conv: &DeviceConv,
-        input: DevicePointer,
+        input: Maps,
         (images, height, width): (usize, usize, usize),
-        out: DevicePointer,
+        (out, ldc): (DevicePointer, usize),
         residual: DevicePointer,
     ) -> Result<(usize, usize), Error> {
-        let (oh, ow) = ((height - 1) / conv.stride + 1, (width - 1) / conv.stride + 1);
+        let sliding = conv.sliding(height, width)?;
+        let (oh, ow) = (sliding.oh as usize, sliding.ow as usize);
         let (m, n) = (images * oh * ow, conv.outputs);
-        let (function, bn) = match (conv.rounding == Rounding::Tf32 && self.tensor_cores, n <= 64) {
-            (true, true) => (&self.kernels.conv_tf32_128x64, 64),
-            (true, false) => (&self.kernels.conv_tf32_128x128, 128),
-            (false, true) => (&self.kernels.conv_128x64, 64),
-            (false, false) => (&self.kernels.conv_128x128, 128),
+        let kernels = &self.kernels;
+        let (function, input, bn) = match (input, conv.rounding == Rounding::Tf32 && self.tensor_cores, n <= 64) {
+            (Maps::Floats(input), true, true) => (&kernels.conv_tf32_128x64, input, 64),
+            (Maps::Floats(input), true, false) => (&kernels.conv_tf32_128x128, input, 128),
+            (Maps::Floats(input), false, true) => (&kernels.conv_128x64, input, 64),
+            (Maps::Floats(input), false, false) => (&kernels.conv_128x128, input, 128),
+            (Maps::Images(input), ..) => (&kernels.conv_image_128x64, input, 64),
         };
         let int = |v: usize| i32::try_from(v).map_err(|_| backend(format!("size {v}")));
-        let (h, w, c, oh_, ow_, stride) =
-            (int(height)?, int(width)?, int(conv.inputs)?, int(oh)?, int(ow)?, int(conv.stride)?);
-        let (m_, n_, act) = (int(m)?, int(n)?, Activation::Relu as i32);
+        let (ldc, m_, n_, act, round) = (int(ldc)?, int(m)?, int(n)?, Activation::Relu as i32, conv.rounding as i32);
         let b = conv.weight.ptr(&self.stream);
         let bias = conv.bias.ptr(&self.stream);
         let scale = conv.scale.ptr(&self.stream);
         let mut launch = self.stream.launch_builder(function);
-        launch.arg(&input).arg(&h).arg(&w).arg(&c).arg(&oh_).arg(&ow_).arg(&stride).arg(&b).arg(&out);
-        let round = conv.rounding as i32;
-        launch.arg(&scale).arg(&bias).arg(&residual).arg(&m_).arg(&n_).arg(&act).arg(&round);
+        launch.arg(&input).arg(&sliding).arg(&b).arg(&out).arg(&ldc).arg(&scale).arg(&bias).arg(&residual);
+        launch.arg(&m_).arg(&n_).arg(&act).arg(&round);
         let config = Self::config((n.div_ceil(bn), m.div_ceil(128), 1))?;
         // SAFETY: the arguments match `CONV_GEMM`'s parameters; `input` holds `images` maps of
-        // `height x width x inputs` and `out` (and `residual`) `m x n` values.
+        // `height x width x inputs`, `out` `m` rows of `n` values `ldc` apart, and `residual`, if
+        // any, the same.
         unsafe { launch.launch(config) }.map(|_| ()).map_err(backend)?;
         Ok((oh, ow))
     }
@@ -450,6 +460,32 @@ impl Gpu {
         }
     }
 }
+
+/// Maps that a convolution reads: values, or the bytes of DeepVariant's images.
+#[derive(Debug, Clone, Copy)]
+enum Maps {
+    Floats(DevicePointer),
+    Images(DevicePointer),
+}
+
+/// How a convolution slides over its maps, as the kernels take it (`Sliding`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct Sliding {
+    h: i32,
+    w: i32,
+    c: i32,
+    kh: i32,
+    kw: i32,
+    ph: i32,
+    pw: i32,
+    oh: i32,
+    ow: i32,
+    stride: i32,
+}
+
+// SAFETY: ten integers, laid out as the kernels' struct of the same fields.
+unsafe impl DeviceRepr for Sliding {}
 
 /// A device buffer that grows to the largest size asked for.
 #[derive(Debug, Default)]
@@ -578,19 +614,28 @@ impl DeviceDense {
     }
 }
 
-/// A 3x3 convolution and its batch norm on the device: weight `[9 * inputs][outputs]`.
+/// A convolution and its batch norm on the device: weight `[rows * columns * inputs][outputs]`.
 #[derive(Debug)]
 struct DeviceConv {
     weight: CudaSlice<f32>,
     bias: CudaSlice<f32>,
     inputs: usize,
     outputs: usize,
+    /// Rows and columns of the kernel, and of the zeros on each side of a map.
+    kernel: [usize; 2],
+    padding: [usize; 2],
     stride: usize,
     /// How the float32 product rounds.
     rounding: Rounding,
     /// The batch norm's scale, applied after the product: `weight` holds the convolution's own
-    /// weights, as libtorch multiplies them.
+    /// weights, as libtorch and TensorFlow multiply them.
     scale: CudaSlice<f32>,
+}
+
+impl Outputs for DeviceConv {
+    fn outputs(&self) -> usize {
+        self.outputs
+    }
 }
 
 impl DeviceConv {
@@ -609,8 +654,42 @@ impl DeviceConv {
             bias: gpu.upload(&conv.bias)?,
             inputs: conv.in_channels,
             outputs: conv.out_channels,
+            kernel: [3, 3],
+            padding: [1, 1],
             stride: conv.stride,
             rounding: Rounding::Tf32,
+        })
+    }
+
+    fn from_layer(gpu: &Gpu, layer: &Layer, rounding: Rounding) -> Result<Self, Error> {
+        Ok(Self {
+            scale: gpu.upload(&layer.scale)?,
+            weight: gpu.upload(&layer.weight)?,
+            bias: gpu.upload(&layer.bias)?,
+            inputs: layer.inputs,
+            outputs: layer.outputs,
+            kernel: layer.kernel,
+            padding: layer.padding,
+            stride: layer.stride,
+            rounding,
+        })
+    }
+
+    /// How it slides over maps of `height x width`.
+    fn sliding(&self, height: usize, width: usize) -> Result<Sliding, Error> {
+        let size = |len: usize, i: usize| (len + 2 * self.padding[i] - self.kernel[i]) / self.stride + 1;
+        let int = |v: usize| i32::try_from(v).map_err(|_| backend(format!("size {v}")));
+        Ok(Sliding {
+            h: int(height)?,
+            w: int(width)?,
+            c: int(self.inputs)?,
+            kh: int(self.kernel[0])?,
+            kw: int(self.kernel[1])?,
+            ph: int(self.padding[0])?,
+            pw: int(self.padding[1])?,
+            oh: int(size(height, 0))?,
+            ow: int(size(width, 1))?,
+            stride: int(self.stride)?,
         })
     }
 }

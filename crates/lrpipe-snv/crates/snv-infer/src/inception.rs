@@ -24,6 +24,10 @@ const EPSILON: f32 = 1e-3;
 const INSIDE: [usize; 8] = [0, 1, 3, 4, 26, 29, 71, 75];
 const STRIDED: [usize; 5] = [0, 26, 29, 71, 75];
 
+/// A weight this small has no part in a result: the values it multiplies would have to pass 1e12,
+/// and a batch norm keeps them near 1. Training leaves whole channels of such weights.
+const NEGLIGIBLE: f32 = 1e-20;
+
 /// Convolutions in the two halves of the stem, each before a max pool.
 const STEM: [usize; 2] = [3, 2];
 
@@ -89,13 +93,56 @@ pub(crate) struct Layer {
 }
 
 impl Network<Layer> {
-    /// Loads the network from its SavedModel, the directory `path`.
+    /// Loads the network from its SavedModel, the directory `path`, without the channels that are
+    /// always 0.
     ///
     /// # Errors
     ///
     /// If the directory cannot be read or does not hold this network.
     pub(crate) fn load(path: &Path) -> Result<Self, Error> {
-        Self::from_weights(&mut Weights::new(path, read_variables(path)?))
+        let mut weights = Weights::new(path, read_variables(path)?);
+        let mut network = Self::from_weights(&mut weights)?;
+        if !network.drop_dead_channels() {
+            return Err(weights.bad("a block of the network is always 0".to_owned()));
+        }
+        Ok(network)
+    }
+
+    /// Takes out the channels whose weights are negligible and whose bias is negative, which the
+    /// ReLU makes 0 whatever the image: the sums that leaves are the same without their zeros.
+    /// Returns whether every block still has a channel.
+    fn drop_dead_channels(&mut self) -> bool {
+        // The channels that are left of the maps so far, and how many there were.
+        let (mut live, mut channels): (Vec<_>, _) = ((0..IMAGE_SHAPE[2]).collect(), IMAGE_SHAPE[2]);
+        for layer in self.stem.iter_mut().flatten() {
+            channels = layer.outputs;
+            live = layer.drop_dead_channels(&live, 1);
+        }
+        for block in &mut self.blocks {
+            let (mut joined, mut at) = (Vec::new(), 0);
+            block.retain_mut(|branch| {
+                if branch.ends.is_empty() {
+                    joined.extend(live.iter().map(|channel| at + channel));
+                    at += channels;
+                    return true;
+                }
+                let mut inside = live.clone();
+                for layer in &mut branch.chain {
+                    inside = layer.drop_dead_channels(&inside, 1);
+                }
+                branch.ends.retain_mut(|layer| {
+                    let outputs = layer.outputs;
+                    joined.extend(layer.drop_dead_channels(&inside, 0).iter().map(|channel| at + channel));
+                    at += outputs;
+                    layer.outputs > 0
+                });
+                !branch.ends.is_empty()
+            });
+            (live, channels) = (joined, at);
+        }
+        let rows = self.classes.weight.as_chunks::<CLASSES>().0;
+        self.classes.weight = live.iter().flat_map(|&channel| rows[channel]).collect();
+        !live.is_empty()
     }
 
     pub(crate) fn from_weights(weights: &mut Weights) -> Result<Self, Error> {
@@ -174,6 +221,27 @@ impl<C: Outputs> Branch<C> {
 }
 
 impl Layer {
+    /// Takes out the outputs that are always 0, unless that leaves fewer than `least`, and the
+    /// inputs that are not in `inputs`. Returns the numbers of the outputs that are left.
+    fn drop_dead_channels(&mut self, inputs: &[usize], least: usize) -> Vec<usize> {
+        let taps = self.weight.chunks_exact(self.inputs * self.outputs);
+        let rows: Vec<&[f32]> =
+            taps.flat_map(|tap| inputs.iter().map(|&input| &tap[input * self.outputs..][..self.outputs])).collect();
+        let mut alive: Vec<bool> = self.bias.iter().map(|&bias| bias >= 0.0).collect();
+        for row in &rows {
+            alive.iter_mut().zip(*row).for_each(|(alive, weight)| *alive |= weight.abs() >= NEGLIGIBLE);
+        }
+        let mut left: Vec<usize> = (0..self.outputs).filter(|&output| alive[output]).collect();
+        if left.len() < least {
+            left = (0..least).collect();
+        }
+        let of_left = |values: &[f32]| left.iter().map(|&output| values[output]).collect::<Vec<_>>();
+        self.weight = rows.iter().flat_map(|row| of_left(row)).collect();
+        (self.scale, self.bias) = (of_left(&self.scale), of_left(&self.bias));
+        (self.inputs, self.outputs) = (inputs.len(), left.len());
+        left
+    }
+
     /// Convolution `number` and its batch norm, for `inputs` channels.
     fn from_weights(weights: &mut Weights, number: usize, inputs: usize) -> Result<Self, Error> {
         let suffix = if number == 0 { String::new() } else { format!("_{number}") };

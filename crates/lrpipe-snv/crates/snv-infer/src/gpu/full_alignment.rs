@@ -4,7 +4,7 @@ use std::path::Path;
 
 use cudarc::driver::PushKernelArg;
 
-use super::{Activation, Buffer, DeviceConv, DeviceDense, Direction, Gpu, NULL, Staging, backend};
+use super::{Activation, Buffer, DeviceConv, DeviceDense, Direction, Gpu, Maps, NULL, Staging, backend};
 use crate::cpu::CpuFullAlignmentModel;
 use crate::{
     Error, FULL_ALIGNMENT_DEPTH, FULL_ALIGNMENT_OUTPUTS, FULL_ALIGNMENT_POSITIONS, FullAlignmentModel,
@@ -146,13 +146,16 @@ impl GpuFullAlignmentModel {
         let largest = n * h1 * w1 * self.conv1.outputs.max(self.blocks[0].0.outputs);
         let [m0, m1, m2] = &mut b.maps;
         let mut maps = [m0.ptr(&stream, largest)?, m1.ptr(&stream, largest)?, m2.ptr(&stream, largest)?];
-        let mut dims = gpu.conv(&self.conv1, x, (n, self.matrix_depth, FULL_ALIGNMENT_POSITIONS), maps[0], NULL)?;
+        let conv = |conv: &DeviceConv, input, dims, out, residual| {
+            gpu.conv(conv, Maps::Floats(input), dims, (out, conv.outputs), residual)
+        };
+        let mut dims = conv(&self.conv1, x, (n, self.matrix_depth, FULL_ALIGNMENT_POSITIONS), maps[0], NULL)?;
         for (i, (conv1, conv2)) in self.blocks.iter().enumerate() {
             let [x, y, z] = maps;
-            gpu.conv(conv1, x, (n, dims.0, dims.1), y, NULL)?;
-            gpu.conv(conv2, y, (n, dims.0, dims.1), z, x)?;
+            conv(conv1, x, (n, dims.0, dims.1), y, NULL)?;
+            conv(conv2, y, (n, dims.0, dims.1), z, x)?;
             match self.strided.get(i) {
-                Some(strided) => dims = gpu.conv(strided, z, (n, dims.0, dims.1), x, NULL)?,
+                Some(strided) => dims = conv(strided, z, (n, dims.0, dims.1), x, NULL)?,
                 None => maps = [z, y, x],
             }
         }
