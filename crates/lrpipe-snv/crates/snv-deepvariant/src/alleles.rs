@@ -77,6 +77,34 @@ pub enum Supports {
     Other,
 }
 
+/// One of a candidate's alternate alleles, or two together: what a network is asked about, the
+/// others being left out. Sets are ordered as DeepVariant orders the lists of their numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AlleleSet {
+    first: u8,
+    second: Option<u8>,
+}
+
+impl AlleleSet {
+    /// The sets of a candidate with `alternates` alternate alleles: each allele, then each pair.
+    pub fn all(alternates: usize) -> impl Iterator<Item = Self> {
+        let count = alternates as u8;
+        let pairs = (0..count).flat_map(move |first| (first + 1..count).map(move |second| (first, Some(second))));
+        (0..count).map(|first| (first, None)).chain(pairs).map(|(first, second)| Self { first, second })
+    }
+
+    /// The numbers of its alleles, ascending.
+    pub fn alleles(self) -> impl Iterator<Item = u8> + Clone {
+        std::iter::once(self.first).chain(self.second)
+    }
+
+    /// Whether alternate allele `i` is one of its.
+    #[must_use]
+    pub fn contains(self, i: u8) -> bool {
+        self.first == i || self.second == Some(i)
+    }
+}
+
 /// A read at a candidate.
 #[derive(Clone, Copy, Debug)]
 pub struct Support {
@@ -121,6 +149,12 @@ impl Candidate {
     #[must_use]
     pub fn end(&self) -> u32 {
         self.start + self.reference.len() as u32
+    }
+
+    /// Whether the alleles of `set` replace one base by another.
+    #[must_use]
+    pub fn is_substitution(&self, set: AlleleSet) -> bool {
+        self.reference.len() == 1 && set.alleles().all(|i| self.alternates[usize::from(i)].len() == 1)
     }
 }
 

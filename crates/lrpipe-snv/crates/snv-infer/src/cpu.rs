@@ -11,6 +11,7 @@ mod activation;
 pub(crate) mod conv;
 pub(crate) mod full_alignment;
 pub(crate) mod pileup;
+mod small;
 #[cfg(test)]
 pub(crate) mod synthetic;
 #[cfg(test)]
@@ -29,6 +30,7 @@ pub(crate) use conv::BatchNorm;
 pub(crate) use conv::{Conv, Epilogue};
 pub use full_alignment::CpuFullAlignmentModel;
 pub use pileup::CpuPileupModel;
+pub use small::{SMALL_MODEL_FEATURES, SmallModel};
 
 /// Whether a matrix product replaces the output or is added to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +144,7 @@ impl Dense {
     }
 
     /// `F.linear` over `n` rows of `x`, followed by `activation` on each value.
-    fn forward(&self, x: &[f32], n: usize, activation: fn(f32) -> f32) -> Vec<f32> {
+    fn forward(&self, x: &[f32], n: usize, activation: impl Fn(f32) -> f32) -> Vec<f32> {
         let outputs = self.bias.len();
         let mut y = vec![0.0; n * outputs];
         matmul(

@@ -12,6 +12,9 @@ lrpipe-reads.workspace = true
 pasta.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+snv-infer.workspace = true
+
 [lints.rust]
 missing_debug_implementations = "warn"
 unsafe_op_in_unsafe_fn = "warn"

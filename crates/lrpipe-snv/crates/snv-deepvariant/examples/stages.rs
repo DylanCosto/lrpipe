@@ -1,7 +1,7 @@
 //! Writes what each stage of calling finds as text, for comparison with what DeepVariant's own
 //! stages find (`dump_stages.py`).
 //!
-//! usage: stages READS REFERENCE CONTIG START END OUTPUT_PREFIX
+//! usage: stages READS REFERENCE SMALL_MODEL CONTIG START END OUTPUT_PREFIX
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -10,11 +10,13 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use lrpipe_reads::{IndexedReads, Reference};
-use snv_deepvariant::alleles::{AlleleCounts, Candidate, Supports};
+use snv_deepvariant::alleles::{AlleleCounts, AlleleSet, Candidate, Supports};
 use snv_deepvariant::gvcf;
 use snv_deepvariant::phasing;
 use snv_deepvariant::reads::{PartitionReads, Reads};
 use snv_deepvariant::regions::{CalledContig, Interval};
+use snv_deepvariant::small_model::{self, Encoder};
+use snv_infer::SmallModel;
 
 /// A number as Python's `repr` writes it.
 fn repr(x: f64) -> String {
@@ -73,9 +75,10 @@ fn support(out: &mut impl Write, n: usize, reads: &PartitionReads<'_>, c: &Candi
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let [_, reads_path, reference_path, contig, start, end, prefix] = &args[..] else {
-        return Err("usage: stages READS REFERENCE CONTIG START END OUTPUT_PREFIX".into());
+    let [_, reads_path, reference_path, small_model, contig, start, end, prefix] = &args[..] else {
+        return Err("usage: stages READS REFERENCE SMALL_MODEL CONTIG START END OUTPUT_PREFIX".into());
     };
+    let small_model = SmallModel::load(Path::new(small_model))?;
     let reference = Reference::open(Path::new(reference_path))?;
     let sequence = reference.sequence(contig)?.ok_or("no such contig")?;
     let bases: Vec<u8> = sequence.as_ref().as_ref().to_ascii_uppercase();
@@ -88,7 +91,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let open = |stage: &str| File::create(format!("{prefix}.{stage}.tsv")).map(BufWriter::new);
     let (mut reads_out, mut counts_out, mut gvcf_out) = (open("reads")?, open("counts")?, open("gvcf")?);
     let (mut candidates_out, mut support_out) = (open("candidates")?, open("support")?);
-    let mut phases_out = open("phases")?;
+    let (mut phases_out, mut small_out) = (open("phases")?, open("small")?);
     let called = CalledContig { name: contig.clone(), len: bases.len() as u32, intervals: vec![interval] };
     let mut counts = AlleleCounts::default();
     for (partition, n) in called.partitions().zip(1..) {
@@ -114,6 +117,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         let phasing = phasing::phase(&candidates, &reads);
         for (i, phase) in phasing.iter().flat_map(|p| p.reads.iter().enumerate()) {
             writeln!(phases_out, "{n}\t{}\t{phase}", key(&reads, i))?;
+        }
+        let mut features = Vec::new();
+        let within = |c: &&Candidate| (partition.start..partition.end).contains(&c.start);
+        for c in candidates.iter().filter(within) {
+            let encoder = Encoder::new(c, phasing.as_ref().map(|p| &p.reads[..]));
+            AlleleSet::all(c.alternates.len()).for_each(|set| encoder.write(set, &mut features));
+        }
+        let probabilities = small_model.predict(&features)?;
+        let sets =
+            candidates.iter().filter(within).flat_map(|c| AlleleSet::all(c.alternates.len()).map(move |s| (c, s)));
+        for (((c, set), p), x) in sets.zip(&probabilities).zip(features.as_chunks::<{ small_model::FEATURES }>().0) {
+            writeln!(
+                small_out,
+                "{n}\t{}\t{}\t{}\t{}\t{}",
+                c.start,
+                join(set.alleles(), ","),
+                u8::from(small_model::is_sure(c, set, p)),
+                join(p.iter().map(|p| format!("{:08x}", p.to_bits())), ","),
+                join(x, ",")
+            )?;
         }
         for (i, c) in candidates.iter().enumerate() {
             if !(partition.start..partition.end).contains(&c.start) {

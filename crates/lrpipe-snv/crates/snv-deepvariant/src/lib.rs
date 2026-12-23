@@ -7,3 +7,4 @@ pub mod phasing;
 pub mod reads;
 pub mod regions;
 pub mod rng;
+pub mod small_model;
