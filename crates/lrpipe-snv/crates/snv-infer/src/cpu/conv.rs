@@ -40,7 +40,7 @@ pub(crate) struct Conv {
     kernel: [usize; 2],
     /// Rows of zeros above and below the input, and columns of them left and right: 1 and 1 in the
     /// full-alignment network.
-    padding: [usize; 2],
+    pub(crate) padding: [usize; 2],
     pub(crate) stride: usize,
     /// `[k][out]` with `k = rows * columns * in` ordered as (row, column, channel), batch norm
     /// folded in.

@@ -180,12 +180,14 @@ struct Kernels {
     gemm_tf32_128x64: CudaFunction,
     conv_tf32_128x128: CudaFunction,
     conv_tf32_128x64: CudaFunction,
+    conv_tf32_128x32: CudaFunction,
     splitk_reduce: CudaFunction,
     lstm_step: CudaFunction,
     int8_to_float: CudaFunction,
     int32_to_float: CudaFunction,
     pyramid_pool: CudaFunction,
     pool_3x3: CudaFunction,
+    fill_rows: CudaFunction,
     mean_positions: CudaFunction,
     softmax_rows: CudaFunction,
 }
@@ -280,12 +282,14 @@ impl Gpu {
             gemm_tf32_128x64: f("gemm_tf32_128x64")?,
             conv_tf32_128x128: f("conv_tf32_128x128")?,
             conv_tf32_128x64: f("conv_tf32_128x64")?,
+            conv_tf32_128x32: f("conv_tf32_128x32")?,
             splitk_reduce: f("splitk_reduce")?,
             lstm_step: f("lstm_step")?,
             int8_to_float: f("int8_to_float")?,
             int32_to_float: f("int32_to_float")?,
             pyramid_pool: f("pyramid_pool")?,
             pool_3x3: f("pool_3x3")?,
+            fill_rows: f("fill_rows")?,
             mean_positions: f("mean_positions")?,
             softmax_rows: f("softmax_rows")?,
         };
@@ -384,22 +388,42 @@ impl Gpu {
         &self,
         conv: &DeviceConv,
         input: Maps,
+        maps: (usize, usize, usize),
+        out: (DevicePointer, usize),
+        residual: DevicePointer,
+    ) -> Result<(usize, usize), Error> {
+        self.conv_rows(conv, input, maps, usize::MAX, out, residual)
+    }
+
+    /// As [`conv`](Self::conv), but writes only the first `rows` rows of each output map, and
+    /// leaves the others as they are.
+    fn conv_rows(
+        &self,
+        conv: &DeviceConv,
+        input: Maps,
         (images, height, width): (usize, usize, usize),
+        rows: usize,
         (out, ldc): (DevicePointer, usize),
         residual: DevicePointer,
     ) -> Result<(usize, usize), Error> {
-        let sliding = conv.sliding(height, width)?;
-        let (oh, ow) = (sliding.oh as usize, sliding.ow as usize);
-        let (m, n) = (images * oh * ow, conv.outputs);
-        let kernels = &self.kernels;
-        let (function, input, bn) = match (input, conv.rounding == Rounding::Tf32 && self.tensor_cores, n <= 64) {
-            (Maps::Floats(input), true, true) => (&kernels.conv_tf32_128x64, input, 64),
-            (Maps::Floats(input), true, false) => (&kernels.conv_tf32_128x128, input, 128),
-            (Maps::Floats(input), false, true) => (&kernels.conv_128x64, input, 64),
-            (Maps::Floats(input), false, false) => (&kernels.conv_128x128, input, 128),
-            (Maps::Images(input), ..) => (&kernels.conv_image_128x64, input, 64),
-        };
         let int = |v: usize| i32::try_from(v).map_err(|_| backend(format!("size {v}")));
+        let mut sliding = conv.sliding(height, width)?;
+        let (oh, ow) = (sliding.oh as usize, sliding.ow as usize);
+        let rows = rows.min(oh);
+        (sliding.oh, sliding.gap) = (int(rows)?, int((oh - rows) * ow)?);
+        let (m, n) = (images * rows * ow, conv.outputs);
+        let kernels = &self.kernels;
+        let (function, input, bn) = match (input, conv.rounding == Rounding::Tf32 && self.tensor_cores) {
+            (Maps::Floats(input), true) if n <= 32 => (&kernels.conv_tf32_128x32, input, 32),
+            (Maps::Floats(input), true) if n <= 64 => (&kernels.conv_tf32_128x64, input, 64),
+            (Maps::Floats(input), true) => (&kernels.conv_tf32_128x128, input, 128),
+            (Maps::Floats(input), false) if n <= 64 => (&kernels.conv_128x64, input, 64),
+            (Maps::Floats(input), false) => (&kernels.conv_128x128, input, 128),
+            (Maps::Images { at, height }, _) => {
+                sliding.h = int(height)?;
+                (&kernels.conv_image_128x64, at, 64)
+            }
+        };
         let (ldc, m_, n_, act, round) = (int(ldc)?, int(m)?, int(n)?, Activation::Relu as i32, conv.rounding as i32);
         let b = conv.weight.ptr(&self.stream);
         let bias = conv.bias.ptr(&self.stream);
@@ -465,7 +489,11 @@ impl Gpu {
 #[derive(Debug, Clone, Copy)]
 enum Maps {
     Floats(DevicePointer),
-    Images(DevicePointer),
+    /// Images that have only their first `height` rows in memory.
+    Images {
+        at: DevicePointer,
+        height: usize,
+    },
 }
 
 /// How a convolution slides over its maps, as the kernels take it (`Sliding`).
@@ -482,9 +510,10 @@ struct Sliding {
     oh: i32,
     ow: i32,
     stride: i32,
+    gap: i32,
 }
 
-// SAFETY: ten integers, laid out as the kernels' struct of the same fields.
+// SAFETY: eleven integers, laid out as the kernels' struct of the same fields.
 unsafe impl DeviceRepr for Sliding {}
 
 /// A device buffer that grows to the largest size asked for.
@@ -550,19 +579,19 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> Staging<T> {
     /// Queues a copy of `values` to `dst` on the stream; the stream must be synchronized before
     /// the next call.
     fn upload(&mut self, stream: &Arc<CudaStream>, values: &[T], dst: DevicePointer) -> Result<(), Error> {
-        self.upload_parts(stream, &[values], dst)
+        self.upload_with(stream, values.len(), dst, |to| to.copy_from_slice(values))
     }
 
-    /// [`upload`](Self::upload) of all `parts`, one after another.
-    fn upload_parts(&mut self, stream: &Arc<CudaStream>, parts: &[&[T]], dst: DevicePointer) -> Result<(), Error> {
-        let len = parts.iter().map(|part| part.len()).sum();
+    /// [`upload`](Self::upload) of the `len` values that `write` writes, every one of them.
+    fn upload_with(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        len: usize,
+        dst: DevicePointer,
+        write: impl FnOnce(&mut [T]),
+    ) -> Result<(), Error> {
         let pinned = &mut self.ensure(stream, len)?.as_mut_slice().map_err(backend)?[..len];
-        let mut rest = &mut *pinned;
-        for part in parts {
-            let (to, after) = rest.split_at_mut(part.len());
-            to.copy_from_slice(part);
-            rest = after;
-        }
+        write(pinned);
         // SAFETY: `pinned` is page-locked and stays untouched until the stream is synchronized;
         // the caller's `dst` holds `len` values.
         unsafe { cudarc::driver::result::memcpy_htod_async(dst, pinned, stream.cu_stream()) }.map_err(backend)
@@ -713,6 +742,7 @@ impl DeviceConv {
             oh: int(size(height, 0))?,
             ow: int(size(width, 1))?,
             stride: int(self.stride)?,
+            gap: 0,
         })
     }
 }

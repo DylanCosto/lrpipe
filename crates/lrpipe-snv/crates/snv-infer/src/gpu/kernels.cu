@@ -36,9 +36,10 @@ __device__ __forceinline__ float activate(float x, int act) {
 }
 
 // A convolution over [image][h][w][c] maps: kh x kw taps, with ph rows of zeros above and below a
-// map and pw columns of them left and right, at oh x ow positions `stride` apart.
+// map and pw columns of them left and right, at oh x ow positions `stride` apart. Each output map
+// has `gap` positions more in memory, after those, which are left as they are.
 struct Sliding {
-    int h, w, c, kh, kw, ph, pw, oh, ow, stride;
+    int h, w, c, kh, kw, ph, pw, oh, ow, stride, gap;
 };
 
 // Where the left operand of a product comes from.
@@ -48,6 +49,9 @@ struct Lhs {
     int lda;
     // Convolution (implicit im2col): row is (image, oy, ox) and k is (ky, kx, c).
     Sliding s;
+
+    // The row of the output that a convolution's row goes to.
+    __device__ __forceinline__ int place(int row) const { return s.gap ? row + row / (s.oh * s.ow) * s.gap : row; }
 };
 
 // An element of the left operand: a value, or a byte of an image as DeepVariant scales it.
@@ -139,10 +143,11 @@ __device__ __forceinline__ void store_sum(float* out, float acc, int row, int co
     else out[(size_t)row * ldc + col] = epilogue(acc, row, col, ldc, scale, bias, residual, act);
 }
 
-// act(acc * scale + bias (+ residual)); `scale`, a batch norm's, may be null.
+// act(acc * scale + bias (+ residual)); `scale`, a batch norm's, may be null. The sum with it is
+// rounded once, whatever the compiler makes of the code around it.
 __device__ __forceinline__ float epilogue(float acc, int row, int col, int ldc, const float* scale, const float* bias,
                                           const float* residual, int act) {
-    float v = (scale ? acc * scale[col] : acc) + bias[col];
+    float v = scale ? fmaf(acc, scale[col], bias[col]) : acc + bias[col];
     if (residual) v += residual[(size_t)row * ldc + col];
     return activate(v, act);
 }
@@ -274,6 +279,7 @@ __device__ __forceinline__ void gemm128(const Lhs& lhs, const float* __restrict_
     for (int i = 0; i < 8; i++) {
         int row = row0 + (i < 4 ? 4 * ty + i : 64 + 4 * ty + i - 4);
         if (row >= m) continue;
+        if (CONV) row = lhs.place(row);
 #pragma unroll
         for (int j = 0; j < 4 * CN; j++) {
             int col = col0 + 64 * (j / 4) + 4 * tx + j % 4;
@@ -405,21 +411,24 @@ __device__ __forceinline__ void gemm_tf32(const Lhs& lhs, const float* __restric
         }
     }
 #pragma unroll
-    for (int i = 0; i < MT; i++)
+    for (int i = 0; i < 2 * MT; i++) {
+        int row = row0 + wm * 64 + i * 8 + group;
+        if (row >= m) continue;
+        if (CONV) row = lhs.place(row);
 #pragma unroll
-        for (int j = 0; j < NT; j++)
-#pragma unroll
-            for (int q = 0; q < 4; q++) {
-                int row = row0 + wm * 64 + i * 16 + group + (q / 2) * 8;
-                int col = col0 + wn * WN + j * 8 + tig * 2 + q % 2;
-                if (row < m && col < n) store_sum(out, acc[i][j][q], row, col, m, ldc, scale, bias, residual, act);
-            }
+        for (int j = 0; j < 2 * NT; j++) {
+            int col = col0 + wn * WN + (j / 2) * 8 + tig * 2 + j % 2;
+            if (col >= n) continue;
+            store_sum(out, acc[i / 2][j / 2][2 * (i % 2) + j % 2], row, col, m, ldc, scale, bias, residual, act);
+        }
+    }
 }
 
 DENSE_GEMM(gemm_tf32_128x128, (gemm_tf32<128, false>))
 DENSE_GEMM(gemm_tf32_128x64, (gemm_tf32<64, false>))
 CONV_GEMM(conv_tf32_128x128, float, (gemm_tf32<128, true>))
 CONV_GEMM(conv_tf32_128x64, float, (gemm_tf32<64, true>))
+CONV_GEMM(conv_tf32_128x32, float, (gemm_tf32<32, true>))
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
@@ -548,14 +557,19 @@ extern "C" __global__ void pyramid_pool(const float* in, float* out, int images,
 
 // A 3x3 pool of [images][h][w][c] maps into the first c channels of `out`, rows ldc apart: with
 // `largest`, the largest values at every second position whose 3x3 are all inside; otherwise the
-// means at every position, of the 3x3 around it that are inside.
-extern "C" __global__ void pool_3x3(const float* in, float* out, int images, int h, int w, int c, int ldc, int largest) {
+// means at every position, of the 3x3 around it that are inside. Only the first `rows` rows of each
+// output map are written. A block's values follow one another, as neighbours share what they read.
+extern "C" __global__ void pool_3x3(const float* in, float* out, int images, int h, int w, int c, int ldc, int largest,
+                                    int rows) {
     const int oh = largest ? (h - 1) / 2 : h, ow = largest ? (w - 1) / 2 : w;
-    for (long long e = blockIdx.x * 256LL + threadIdx.x; e < (long long)images * oh * ow * c;
-         e += (long long)gridDim.x * 256) {
-        int row = e / c, ch = e % c;
-        int image = row / (oh * ow), pos = row % (oh * ow);
-        int y = pos / ow, x = pos % ow;
+    const unsigned len = (unsigned)images * rows * ow * c, threads = gridDim.x * 256;
+    const unsigned share = (len + threads - 1) / threads;
+    for (unsigned i = 0; i < share; i++) {
+        const unsigned e = (blockIdx.x * share + i) * 256 + threadIdx.x;
+        if (e >= len) break;
+        const int row = e / c, ch = e % c;
+        const int image = row / (rows * ow), pos = row % (rows * ow);
+        const int y = pos / ow, x = pos % ow;
         const float* map = in + (size_t)image * h * w * c + ch;
         float v;
         if (largest) {
@@ -569,7 +583,16 @@ extern "C" __global__ void pool_3x3(const float* in, float* out, int images, int
                 for (int ix = x0; ix < x1; ix++) v += map[((size_t)iy * w + ix) * c];
             v /= (float)((y1 - y0) * (x1 - x0));
         }
-        out[(size_t)row * ldc + ch] = v;
+        out[(size_t)(image * oh * ow + pos) * ldc + ch] = v;
+    }
+}
+
+// Rows from..to of each of the [images][h][row] maps at `out`, from those of the one map at `empty`.
+extern "C" __global__ void fill_rows(const float* empty, float* out, int images, int h, int row, int from, int to) {
+    const unsigned len = (to - from) * row;
+    for (unsigned e = blockIdx.x * 256 + threadIdx.x; e < images * len; e += gridDim.x * 256) {
+        const unsigned image = e / len, at = from * row + e % len;
+        out[(size_t)image * h * row + at] = empty[at];
     }
 }
 

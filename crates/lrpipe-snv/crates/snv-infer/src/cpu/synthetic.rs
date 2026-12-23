@@ -1,12 +1,24 @@
 //! Synthetic checkpoints with the shapes of the original's, for tests of the backends.
 
-use crate::FULL_ALIGNMENT_CHANNELS;
+use std::path::Path;
+
+use super::Weights;
 use crate::checkpoint::{CheckpointTensor, TensorValues};
+use crate::inception::{Layer, Network};
+use crate::{FULL_ALIGNMENT_CHANNELS, IMAGE_LEN, IMAGE_SHAPE};
 
 /// A tensor of `shape` holding `base + scale * sin(i + phase)` over its elements `i`.
 fn wave(shape: &[usize], base: f32, scale: f32, phase: f32) -> CheckpointTensor {
     let numel = shape.iter().product::<usize>();
     let values = (0..numel).map(|i| base + scale * (i as f32 + phase).sin()).collect();
+    CheckpointTensor { shape: shape.to_vec(), values: TensorValues::F32(values) }
+}
+
+/// As [`wave`] around 0, but ever faster, so that sums of neighbours do not cancel out.
+fn chirp(shape: &[usize], scale: f32, phase: f32) -> CheckpointTensor {
+    let numel = shape.iter().product::<usize>();
+    let at = |i: usize| (0.618 * (i as f64).powi(2) + f64::from(phase)).sin() as f32;
+    let values = (0..numel).map(|i| scale * at(i)).collect();
     CheckpointTensor { shape: shape.to_vec(), values: TensorValues::F32(values) }
 }
 
@@ -83,6 +95,92 @@ pub(crate) fn full_alignment_state_with(channels: usize) -> Vec<(String, Checkpo
         linear(&mut state, name, outputs, inputs);
     }
     state
+}
+
+/// A convolution's rows, columns and outputs.
+type Kernel = (usize, usize, usize);
+
+/// The convolutions of a branch that follow one another, and those that share the last one's output.
+type Branch = (&'static [Kernel], &'static [Kernel]);
+
+/// Deterministic weights for an image network like DeepVariant's, with a quarter of the channels.
+fn image_state() -> Vec<(String, CheckpointTensor)> {
+    const STEM: [Kernel; 5] = [(3, 3, 8), (3, 3, 8), (3, 3, 16), (1, 1, 20), (3, 3, 48)];
+    const POOL: Branch = (&[], &[]);
+    const WIDE: &[Branch] = &[
+        (&[], &[(1, 1, 16)]),
+        (&[(1, 1, 12)], &[(5, 5, 16)]),
+        (&[(1, 1, 16), (3, 3, 24)], &[(3, 3, 24)]),
+        (&[], &[(1, 1, 16)]),
+    ];
+    const FACTORED: &[Branch] = &[
+        (&[], &[(1, 1, 48)]),
+        (&[(1, 1, 32), (1, 7, 32)], &[(7, 1, 48)]),
+        (&[(1, 1, 32), (7, 1, 32), (1, 7, 32), (7, 1, 32)], &[(1, 7, 48)]),
+        (&[], &[(1, 1, 48)]),
+    ];
+    const SPLIT: &[Branch] = &[
+        (&[], &[(1, 1, 80)]),
+        (&[(1, 1, 96)], &[(1, 3, 96), (3, 1, 96)]),
+        (&[(1, 1, 112), (3, 3, 96)], &[(1, 3, 96), (3, 1, 96)]),
+        (&[], &[(1, 1, 48)]),
+    ];
+    const SMALLER: [&[Branch]; 2] = [
+        &[(&[], &[(3, 3, 96)]), (&[(1, 1, 16), (3, 3, 24)], &[(3, 3, 24)]), POOL],
+        &[(&[(1, 1, 48)], &[(3, 3, 80)]), (&[(1, 1, 48), (1, 7, 48), (7, 1, 48)], &[(3, 3, 48)]), POOL],
+    ];
+    const BLOCKS: [&[Branch]; 11] =
+        [WIDE, WIDE, WIDE, SMALLER[0], FACTORED, FACTORED, FACTORED, FACTORED, SMALLER[1], SPLIT, SPLIT];
+
+    let (mut state, mut number) = (Vec::new(), 0);
+    // Adds a convolution for `inputs` channels, and returns how many come out of it.
+    let mut conv = |inputs: usize, (height, width, outputs): Kernel| {
+        let suffix = if number == 0 { String::new() } else { format!("_{number}") };
+        let (scale, phase) = (2.0 / ((height * width * inputs) as f32).sqrt(), number as f32);
+        state.push((format!("conv2d{suffix}/kernel"), chirp(&[height, width, inputs, outputs], scale, phase)));
+        for (kind, base, scale) in [("beta", 0.0, 0.1), ("moving_mean", 0.0, 0.1), ("moving_variance", 1.0, 0.5)] {
+            state.push((format!("batch_normalization{suffix}/{kind}"), wave(&[outputs], base, scale, phase)));
+        }
+        number += 1;
+        outputs
+    };
+    let mut channels = STEM.into_iter().fold(IMAGE_SHAPE[2], &mut conv);
+    for block in BLOCKS {
+        let mut joined = 0;
+        for &(chain, ends) in block {
+            let inputs = chain.iter().copied().fold(channels, &mut conv);
+            // A branch without convolutions only pools.
+            joined += if ends.is_empty() { channels } else { ends.iter().map(|&kernel| conv(inputs, kernel)).sum() };
+        }
+        channels = joined;
+    }
+    let scale = 2.0 / (channels as f32).sqrt();
+    state.push(("classification/kernel".to_owned(), chirp(&[channels, 3], scale, 6.0)));
+    state.push(("classification/bias".to_owned(), wave(&[3], 0.0, 0.1, 7.0)));
+    state
+}
+
+/// The image network with synthetic weights.
+pub(crate) fn image_network() -> Network<Layer> {
+    let mut weights = Weights::new(Path::new("synthetic"), image_state());
+    Network::from_weights(&mut weights).expect("the weights cover the network")
+}
+
+/// Whole images, one after another: each has as many rows as `rows` says, and empty ones below.
+pub(crate) fn images(rows: &[u8]) -> Vec<u8> {
+    let mut images = Vec::with_capacity(rows.len() * IMAGE_LEN);
+    for (image, &rows) in rows.iter().enumerate() {
+        let len = usize::from(rows) * (IMAGE_LEN / IMAGE_SHAPE[0]);
+        images.extend((0..len).map(|i| 1 + (i * (37 + image) % 254) as u8));
+        images.resize((image + 1) * IMAGE_LEN, 0);
+    }
+    images
+}
+
+/// The first rows of whole `images`, so many of each as `rows` says.
+pub(crate) fn first_rows(images: &[u8], rows: &[u8]) -> Vec<u8> {
+    let first = |(image, &rows)| &images[image * IMAGE_LEN..][..usize::from(rows) * (IMAGE_LEN / IMAGE_SHAPE[0])];
+    rows.iter().enumerate().flat_map(first).copied().collect()
 }
 
 /// The largest difference between two probability vectors.

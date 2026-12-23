@@ -16,7 +16,7 @@ use md5::{Digest as _, Md5};
 use snv_deepvariant::alleles::{AlleleCounts, AlleleSet, Candidate, Supports};
 use snv_deepvariant::gvcf;
 use snv_deepvariant::phasing;
-use snv_deepvariant::pileup::{IMAGE_BYTES, Images};
+use snv_deepvariant::pileup::{Drawn, IMAGE_BYTES, Images, ROW_BYTES};
 use snv_deepvariant::reads::{PartitionReads, Reads};
 use snv_deepvariant::regions::{CalledContig, Interval};
 use snv_deepvariant::small_model::{self, Encoder};
@@ -157,10 +157,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             if unsure.is_empty() {
                 continue;
             }
-            let mut drawn = Vec::new();
+            let mut drawn = Drawn::default();
             images.draw(c, &unsure, &mut drawn);
-            for (set, image) in unsure.iter().zip(drawn.as_chunks::<IMAGE_BYTES>().0) {
-                let digest: String = Md5::digest(image).iter().map(|byte| format!("{byte:02x}")).collect();
+            let mut pixels = &drawn.pixels[..];
+            for (set, &rows) in unsure.iter().zip(&drawn.rows) {
+                let (image, rest) = pixels.split_at(usize::from(rows) * ROW_BYTES);
+                pixels = rest;
+                // DeepVariant's image has the black rows below too.
+                let whole = [image, &[0; IMAGE_BYTES][image.len()..]].concat();
+                let digest: String = Md5::digest(whole).iter().map(|byte| format!("{byte:02x}")).collect();
                 writeln!(images_out, "{}\t{}\t{digest}", c.start, join(set.alleles(), ","))?;
             }
         }

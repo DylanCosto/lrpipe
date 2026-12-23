@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
 use anyhow::Result;
-use snv_deepvariant::pileup::IMAGE_BYTES;
-use snv_infer::GpuImageModel;
+use snv_deepvariant::pileup::Drawn;
+use snv_infer::{GpuImageModel, ImageBatch};
 
 use super::calling::{Spare, Step, Stopped, Summary};
 
@@ -17,7 +17,7 @@ const BATCH: usize = 512;
 
 /// Images for the GPU, and where its answers go.
 pub(super) struct Request {
-    images: Vec<u8>,
+    images: Drawn,
     answers: SyncSender<Vec<[f32; 3]>>,
 }
 
@@ -35,7 +35,7 @@ impl Queue {
     }
 
     /// Asks about `images`, and returns where the answers will come.
-    pub(super) fn ask(&self, images: Vec<u8>) -> Result<Receiver<Vec<[f32; 3]>>, Stopped> {
+    pub(super) fn ask(&self, images: Drawn) -> Result<Receiver<Vec<[f32; 3]>>, Stopped> {
         let (answers, receiver) = mpsc::sync_channel(1);
         self.0.send(Request { images, answers }).map_err(|_| Stopped)?;
         Ok(receiver)
@@ -47,7 +47,7 @@ impl Queue {
 pub(super) fn score(
     model: &mut GpuImageModel,
     queue: &Receiver<Request>,
-    spare: &Spare<Vec<u8>>,
+    spare: &Spare<Drawn>,
     summary: &Summary,
 ) -> Result<()> {
     // What waits to be begun, and who waits for the answers to what is under way.
@@ -62,15 +62,15 @@ pub(super) fn score(
                 clock = summary.clock();
             }
             let Some(next) = next else { break };
-            images += next.images.len() / IMAGE_BYTES;
+            images += next.images.rows.len();
             requests.push(next);
         }
         // A second batch is begun early only if it is full: more may come while the first runs.
         if !requests.is_empty() && (waiting.is_empty() || images >= BATCH && waiting.len() < 2) {
-            let parts: Vec<&[u8]> = requests.iter().map(|request| &request.images[..]).collect();
-            model.begin(&parts)?;
+            let batches = requests.iter().map(|request| ImageBatch::new(&request.images.rows, &request.images.pixels));
+            model.begin(&batches.collect::<Result<Vec<_>, _>>()?)?;
             let without_images = |Request { images, answers }| {
-                let count = images.len() / IMAGE_BYTES;
+                let count = images.rows.len();
                 spare.give(images);
                 Awaiting(count, answers)
             };

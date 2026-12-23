@@ -10,8 +10,11 @@ use crate::saved_model::read_variables;
 /// Rows, columns and channels of the images that DeepVariant's PacBio model looks at.
 pub const IMAGE_SHAPE: [usize; 3] = [100, 147, 10];
 
+/// Bytes in a row of one of those images.
+pub(crate) const ROW_LEN: usize = IMAGE_SHAPE[1] * IMAGE_SHAPE[2];
+
 /// Bytes in one of those images.
-pub const IMAGE_LEN: usize = IMAGE_SHAPE[0] * IMAGE_SHAPE[1] * IMAGE_SHAPE[2];
+pub const IMAGE_LEN: usize = IMAGE_SHAPE[0] * ROW_LEN;
 
 /// The probabilities of the reference, one alternate allele and two.
 pub(crate) const CLASSES: usize = 3;
@@ -54,6 +57,69 @@ const BLOCKS: [Shape; 11] = {
         [&[(None, 0, 1), (None, 2, 1), (Largest, 0, 0)], &[(None, 1, 1), (None, 3, 1), (Largest, 0, 0)]];
     [WIDE, WIDE, WIDE, SMALLER[0], FACTORED, FACTORED, FACTORED, FACTORED, SMALLER[1], SPLIT, SPLIT]
 };
+
+/// The rows below a map's own that a layer of the stem reads, whose windows are three rows high.
+pub(crate) const REACH: usize = 2;
+
+/// Images for the network, one after another, each without the empty rows at its bottom, whose
+/// bytes are all 0.
+///
+/// An image has a row for each read, and most have far fewer than would fill them. What the first
+/// layers make of the empty rows is the same for every image, so the networks work it out once.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageBatch<'a> {
+    rows: &'a [u8],
+    bytes: &'a [u8],
+}
+
+impl<'a> ImageBatch<'a> {
+    /// The images of which `bytes` are the first rows, `[row][column][channel]` as
+    /// [`IMAGE_SHAPE`] has them, so many of each as `rows` says.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InputLength`] if there are more or fewer `bytes` than those rows have, or an image
+    /// is said to have more rows than there are in one.
+    pub fn new(rows: &'a [u8], bytes: &'a [u8]) -> Result<Self, Error> {
+        if let Some(&rows) = rows.iter().find(|&&rows| usize::from(rows) > IMAGE_SHAPE[0]) {
+            return Err(Error::InputLength { len: usize::from(rows) * ROW_LEN, tensor_len: IMAGE_LEN });
+        }
+        let expected = rows.iter().map(|&rows| usize::from(rows)).sum::<usize>() * ROW_LEN;
+        if bytes.len() != expected {
+            return Err(Error::InputLength { len: bytes.len(), tensor_len: expected });
+        }
+        Ok(Self { rows, bytes })
+    }
+
+    /// How many images there are.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The bytes of each image's first rows.
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a [u8]> {
+        let mut rest = self.bytes;
+        self.rows.iter().map(move |&rows| {
+            let (image, after) = rest.split_at(usize::from(rows) * ROW_LEN);
+            rest = after;
+            image
+        })
+    }
+}
+
+/// The rows of a map that can differ from those of an empty image's, if of the map it is made from
+/// only the first `drawn` do. `height` is how many it has, the first of them made from the rows
+/// from `padding` above the other's first on, and each of the next from rows `stride` further down.
+pub(crate) fn drawn_rows(drawn: usize, padding: usize, stride: usize, height: usize) -> usize {
+    (drawn + padding).div_ceil(stride).min(height)
+}
 
 /// The network, with its convolutions as `C`.
 #[derive(Debug)]
@@ -187,6 +253,11 @@ impl Network<Layer> {
 }
 
 impl<C> Network<C> {
+    /// The layers of the stem in order: a convolution, or `None` for a max pool.
+    pub(crate) fn stem_layers(&self) -> impl Iterator<Item = Option<&C>> {
+        self.stem.iter().flat_map(|half| half.iter().map(Some).chain([None]))
+    }
+
     /// The same network with its convolutions as `make` makes them.
     pub(crate) fn map<D, E>(self, mut make: impl FnMut(C) -> Result<D, E>) -> Result<Network<D>, E> {
         let mut all = |layers: Vec<C>| layers.into_iter().map(&mut make).collect::<Result<Vec<_>, _>>();
@@ -258,5 +329,85 @@ impl Layer {
         let padding = if INSIDE.contains(&number) { [0, 0] } else { [(height - 1) / 2, (width - 1) / 2] };
         let stride = if STRIDED.contains(&number) { 2 } else { 1 };
         Ok(Self { kernel: [height, width], inputs, outputs, stride, padding, weight, scale, bias })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::CpuImageModel;
+    use crate::cpu::synthetic::{first_rows, image_network, images, largest_difference};
+
+    #[test]
+    fn channels_that_are_always_0_have_no_part_in_the_answers() {
+        // Outputs of a convolution that only negligible weights lead to, and whose bias is negative.
+        fn silence(layer: &mut Layer, outputs: std::ops::Range<usize>) {
+            for weights in layer.weight.chunks_exact_mut(layer.outputs) {
+                weights[outputs.clone()].fill(1e-25);
+            }
+            layer.bias[outputs].fill(-0.1);
+        }
+        let network = || {
+            let mut network = image_network();
+            silence(&mut network.stem[0][0], 2..5);
+            silence(&mut network.stem[1][1], 40..48);
+            // A branch's only end, all of a layer inside a branch, and one of two ends.
+            silence(&mut network.blocks[1][0].ends[0], 0..16);
+            silence(&mut network.blocks[4][2].chain[1], 0..32);
+            silence(&mut network.blocks[9][1].ends[1], 0..96);
+            network
+        };
+        let mut fewer = network();
+        assert!(fewer.drop_dead_channels());
+        assert_eq!((fewer.stem[0][0].outputs, fewer.stem[0][1].inputs, fewer.stem[1][1].outputs), (5, 5, 40));
+        assert_eq!((fewer.blocks[1].len(), fewer.blocks[9][1].ends.len()), (3, 1));
+        assert_eq!(fewer.blocks[4][2].chain[1].outputs, 1, "a layer inside a branch keeps an output");
+
+        let rows = [60, 25];
+        let bytes = first_rows(&images(&rows), &rows);
+        let images = ImageBatch::new(&rows, &bytes).expect("two images");
+        let [all, fewer] = [network(), fewer].map(|network| CpuImageModel::new(network).predict(images));
+        let difference = largest_difference(all.as_flattened(), fewer.as_flattened());
+        assert!(difference < 1e-5, "largest difference {difference}");
+
+        let mut dead = image_network();
+        for layer in dead.blocks[10].iter_mut().flat_map(|branch| &mut branch.ends) {
+            silence(layer, 0..layer.outputs);
+        }
+        assert!(!dead.drop_dead_channels(), "nothing is left of the last block");
+    }
+
+    #[test]
+    fn images_are_as_long_as_their_rows() {
+        let bytes: Vec<u8> = (0..3 * ROW_LEN).map(|i| (i / ROW_LEN) as u8).collect();
+        let images = ImageBatch::new(&[2, 0, 1], &bytes).expect("three rows");
+        assert_eq!((images.len(), images.is_empty()), (3, false));
+        let first: Vec<Option<u8>> = images.iter().map(|image| image.first().copied()).collect();
+        assert_eq!(first, [Some(0), None, Some(2)]);
+        assert_eq!(images.iter().map(|image| image.len() / ROW_LEN).collect::<Vec<_>>(), [2, 0, 1]);
+
+        ImageBatch::new(&[1, 1], &bytes).expect_err("a row too many");
+        ImageBatch::new(&[4], &bytes).expect_err("a row too few");
+        let too_high = vec![0; 101 * ROW_LEN];
+        ImageBatch::new(&[101], &too_high).expect_err("an image has 100 rows");
+    }
+
+    /// The rows a layer makes of its input's first ones, against every row it reads.
+    #[test]
+    fn a_row_differs_if_one_that_it_is_made_from_does() {
+        // The stem's windows: their rows, the rows of zeros above the input, and the stride.
+        for (kernel, padding, stride) in [(3, 0, 2), (3, 0, 1), (3, 1, 1), (1, 0, 1)] {
+            for input in 5..=20 {
+                let height = (input + 2 * padding - kernel) / stride + 1;
+                for drawn in 0..=input {
+                    let differs = |row: usize| (row * stride..row * stride + kernel).any(|at| at < drawn + padding);
+                    let expected = (0..height).filter(|&row| differs(row)).count();
+                    let rows = drawn_rows(drawn, padding, stride, height);
+                    assert_eq!(rows, expected, "{drawn} of {input} rows, kernel {kernel}, stride {stride}");
+                    // No row that is drawn is made from one further down than the maps are kept.
+                    assert!(rows == 0 || (rows - 1) * stride + kernel <= drawn + padding + REACH);
+                }
+            }
+        }
     }
 }

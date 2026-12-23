@@ -24,7 +24,7 @@ pub const CHANNELS: usize = 10;
 pub const IMAGE_BYTES: usize = HEIGHT * ROW_BYTES;
 
 /// The bytes of one of its rows.
-const ROW_BYTES: usize = WIDTH * CHANNELS;
+pub const ROW_BYTES: usize = WIDTH * CHANNELS;
 
 /// The columns before the candidate's.
 const BEFORE: u32 = (WIDTH / 2) as u32;
@@ -189,6 +189,24 @@ impl Aligned<'_> {
 /// The rows that show how the reads differ from one alternate allele's haplotype.
 type Differences = Vec<[u8; WIDTH]>;
 
+/// Images, one after another, each without the rows at its bottom that show no read: black ones,
+/// all 0.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Drawn {
+    /// How many rows each image has.
+    pub rows: Vec<u8>,
+    /// Those rows, [`ROW_BYTES`] each.
+    pub pixels: Vec<u8>,
+}
+
+impl Drawn {
+    /// Leaves no image.
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.pixels.clear();
+    }
+}
+
 /// Draws the images of a partition's candidates.
 #[derive(Debug)]
 pub struct Images<'a> {
@@ -219,10 +237,10 @@ impl<'a> Images<'a> {
         }
     }
 
-    /// Adds an image of `candidate` to `out` for each of `sets`: [`IMAGE_BYTES`] bytes each.
+    /// Adds an image of `candidate` to `out` for each of `sets`.
     ///
     /// Candidates must be given in order.
-    pub fn draw(&mut self, candidate: &Candidate, sets: &[AlleleSet], out: &mut Vec<u8>) {
+    pub fn draw(&mut self, candidate: &Candidate, sets: &[AlleleSet], out: &mut Drawn) {
         self.trim(candidate);
         for support in &candidate.support {
             if let Supports::Alternate(allele) = support.allele {
@@ -456,19 +474,20 @@ fn write(
     rows: &[(Option<u8>, [Pixel; WIDTH])],
     first: Option<&Differences>,
     second: Option<&Differences>,
-    out: &mut Vec<u8>,
+    out: &mut Drawn,
 ) {
-    let from = out.len();
-    out.resize(from + IMAGE_BYTES, 0);
-    let (top, read_rows) = out[from..].split_at_mut(REFERENCE_ROWS * ROW_BYTES);
+    let count = rows.len().max(first.map_or(0, Vec::len)).max(second.map_or(0, Vec::len));
+    out.rows.push((REFERENCE_ROWS + count) as u8);
+    let from = out.pixels.len();
+    out.pixels.resize(from + (REFERENCE_ROWS + count) * ROW_BYTES, 0);
+    let (top, read_rows) = out.pixels[from..].split_at_mut(REFERENCE_ROWS * ROW_BYTES);
     let beside = |differences: Option<&Differences>| [if differences.is_some() { SAME } else { 0 }; WIDTH];
     let (own, others) = top.split_at_mut(ROW_BYTES);
     write_row(own, &reference.map(reference_pixel), 0, &beside(first), &beside(second));
     others.as_chunks_mut::<ROW_BYTES>().0.iter_mut().for_each(|row| row.copy_from_slice(own));
 
     let row_of = |differences: Option<&Differences>, i: usize| differences.and_then(|d| d.get(i)).copied();
-    let count = rows.len().max(first.map_or(0, Vec::len)).max(second.map_or(0, Vec::len));
-    for (i, out) in read_rows.as_chunks_mut::<ROW_BYTES>().0.iter_mut().enumerate().take(count) {
+    for (i, out) in read_rows.as_chunks_mut::<ROW_BYTES>().0.iter_mut().enumerate() {
         let (supports, pixels) = rows.get(i).map_or((None, &[0; WIDTH]), |(supports, pixels)| (*supports, pixels));
         let support = if supports.is_some_and(|allele| set.contains(allele)) { YES } else { NO };
         let [first, second] = [first, second].map(|differences| row_of(differences, i).unwrap_or([0; WIDTH]));

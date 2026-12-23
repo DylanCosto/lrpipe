@@ -1,4 +1,7 @@
 //! DeepVariant's main network on the CPU.
+//!
+//! The stem, which has most of the network's work, looks at one image at a time and only makes the
+//! rows of its maps that the image's reads have a part in. Those below are an empty image's.
 
 use std::convert::Infallible;
 use std::path::Path;
@@ -6,9 +9,11 @@ use std::path::Path;
 use super::conv::ConvScratch;
 use super::{Conv, Epilogue, softmax};
 use crate::Error;
-use crate::inception::{CLASSES, IMAGE_LEN, IMAGE_SHAPE, Network, Pooling};
+use crate::inception::{
+    CLASSES, IMAGE_LEN, IMAGE_SHAPE, ImageBatch, Layer, Network, Pooling, REACH, ROW_LEN, drawn_rows,
+};
 
-/// Images that go through the network together, so that the deeper layers, whose weights outweigh
+/// Images that go through the blocks together, so that the deeper layers, whose weights outweigh
 /// one image's maps, read their weights once for several.
 const BATCH: usize = 4;
 
@@ -16,10 +21,12 @@ const BATCH: usize = 4;
 #[derive(Debug)]
 pub struct CpuImageModel {
     network: Network<Conv>,
+    /// What each layer of the stem makes of an empty image.
+    empty: Vec<Maps>,
 }
 
 /// Feature maps of a few images, `[image][row][column][channel]`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Maps {
     values: Vec<f32>,
     images: usize,
@@ -35,37 +42,55 @@ impl CpuImageModel {
     ///
     /// If the directory cannot be read or does not hold this network.
     pub fn load(path: &Path) -> Result<Self, Error> {
-        let Ok(network) = Network::load(path)?.map(|layer| Ok::<_, Infallible>(Conv::from(layer)));
-        Ok(Self { network })
+        Network::load(path).map(Self::new)
     }
 
-    /// The probabilities of the reference, one alternate allele and two for each of `images`,
-    /// [`IMAGE_LEN`] bytes each (`[row][column][channel]`).
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InputLength`] if `images` is not a whole number of images.
-    pub fn predict(&self, images: &[u8]) -> Result<Vec<[f32; CLASSES]>, Error> {
-        if !images.len().is_multiple_of(IMAGE_LEN) {
-            return Err(Error::InputLength { len: images.len(), tensor_len: IMAGE_LEN });
+    /// The model with this network.
+    pub(crate) fn new(network: Network<Layer>) -> Self {
+        let Ok(network) = network.map(|layer| Ok::<_, Infallible>(Conv::from(layer)));
+        let (mut maps, mut scratch) = (Maps::default(), ConvScratch::default());
+        maps.show(&[0; IMAGE_LEN], IMAGE_SHAPE[0]);
+        let mut empty: Vec<Maps> = Vec::new();
+        for layer in network.stem_layers() {
+            let mut next = Maps::default();
+            empty.last().unwrap_or(&maps).pass(layer, &mut next, &mut scratch);
+            empty.push(next);
         }
-        let mut buffers = Buffers::default();
-        Ok(images.chunks(BATCH * IMAGE_LEN).flat_map(|images| self.probabilities(images, &mut buffers)).collect())
+        Self { network, empty }
     }
 
-    fn probabilities(&self, images: &[u8], buffers: &mut Buffers) -> Vec<[f32; CLASSES]> {
+    /// The probabilities of the reference, one alternate allele and two for each of `images`.
+    #[must_use]
+    pub fn predict(&self, images: ImageBatch<'_>) -> Vec<[f32; CLASSES]> {
+        let mut buffers = Buffers::default();
+        let images: Vec<&[u8]> = images.iter().collect();
+        images.chunks(BATCH).flat_map(|images| self.probabilities(images, &mut buffers)).collect()
+    }
+
+    /// Adds what the stem makes of the image whose first rows are `image`, and the rest empty, to
+    /// the maps in `joined`. Works in `maps` and `next`.
+    fn stem(&self, image: &[u8], [maps, next]: [&mut Maps; 2], joined: &mut Maps, scratch: &mut ConvScratch) {
+        // How many rows of the maps are not an empty image's. A window of the first layer has three.
+        let mut drawn = (image.len() / ROW_LEN).max(1);
+        maps.show(image, (drawn + REACH).min(IMAGE_SHAPE[0]));
+        for (i, (layer, empty)) in self.network.stem_layers().zip(&self.empty).enumerate() {
+            maps.pass(layer, next, scratch);
+            let (padding, stride) = layer.map_or((0, 2), |conv| (conv.padding[0], conv.stride));
+            drawn = drawn_rows(drawn, padding, stride, empty.height);
+            // The blocks see the whole map.
+            let below = if i + 1 == self.empty.len() { empty.height } else { REACH };
+            next.complete(drawn, below, empty);
+            std::mem::swap(maps, next);
+        }
+        joined.add(maps);
+    }
+
+    fn probabilities(&self, images: &[&[u8]], buffers: &mut Buffers) -> Vec<[f32; CLASSES]> {
         let Buffers { maps, joined, pooled, chain, scratch } = buffers;
-        let [height, width, channels] = IMAGE_SHAPE;
-        maps.reset(images.len() / IMAGE_LEN, height, width, channels);
-        // As DeepVariant scales them.
-        maps.values.extend(images.iter().map(|&value| (f32::from(value) - 128.0) / 128.0));
-        for half in &self.network.stem {
-            for conv in half {
-                conv.apply(maps, joined, scratch);
-                std::mem::swap(maps, joined);
-            }
-            maps.largest(joined);
-            std::mem::swap(maps, joined);
+        maps.reset(0, 0, 0, 0);
+        for image in images {
+            let [one, next] = &mut *chain;
+            self.stem(image, [one, next], maps, scratch);
         }
         for block in &self.network.blocks {
             let channels = block.iter().map(|branch| branch.outputs(maps.channels)).sum();
@@ -133,6 +158,42 @@ impl Maps {
     fn reset(&mut self, images: usize, height: usize, width: usize, channels: usize) {
         self.values.clear();
         (self.images, self.height, self.width, self.channels) = (images, height, width, channels);
+    }
+
+    /// Makes this the first `height` rows of an image that has the rows `image`, and empty ones
+    /// below them, scaled as DeepVariant scales them.
+    fn show(&mut self, image: &[u8], height: usize) {
+        let [_, width, channels] = IMAGE_SHAPE;
+        self.reset(1, height, width, channels);
+        let scaled = |value: u8| (f32::from(value) - 128.0) / 128.0;
+        self.values.extend(image.iter().map(|&value| scaled(value)));
+        self.values.resize(height * ROW_LEN, scaled(0));
+    }
+
+    /// Passes these maps through a layer of the stem, a convolution or else a max pool.
+    fn pass(&self, layer: Option<&Conv>, out: &mut Self, scratch: &mut ConvScratch) {
+        match layer {
+            Some(conv) => conv.apply(self, out, scratch),
+            None => self.largest(out),
+        }
+    }
+
+    /// Keeps the first `drawn` rows of one image's map, and puts the next `below` of an `empty`
+    /// image's under them, if it has as many.
+    fn complete(&mut self, drawn: usize, below: usize, empty: &Self) {
+        let row = self.width * self.channels;
+        self.height = (drawn + below).min(empty.height);
+        self.values.truncate(drawn * row);
+        self.values.extend_from_slice(&empty.values[drawn * row..self.height * row]);
+    }
+
+    /// Adds the maps of more images.
+    fn add(&mut self, more: &Self) {
+        if self.images == 0 {
+            self.reset(0, more.height, more.width, more.channels);
+        }
+        self.images += more.images;
+        self.values.extend_from_slice(&more.values);
     }
 
     /// The values at the positions of `rows` and `columns` of an image.

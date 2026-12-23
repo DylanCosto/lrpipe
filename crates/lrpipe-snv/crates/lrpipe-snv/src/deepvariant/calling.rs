@@ -24,14 +24,14 @@ use snv_deepvariant::calls::{Answer, Call, Model};
 use snv_deepvariant::gvcf::{self, Block};
 use snv_deepvariant::phase_sets::ReadPhases;
 use snv_deepvariant::phasing::{self, AllelePhases};
-use snv_deepvariant::pileup::Images;
+use snv_deepvariant::pileup::{Drawn, Images};
 use snv_deepvariant::reads::{PartitionReads, Reads};
 use snv_deepvariant::regions::{CalledContig, Interval};
 use snv_deepvariant::small_model::{Encoder, is_sure};
 use snv_deepvariant::vcf::Contig;
 #[cfg(feature = "gpu")]
 use snv_infer::GpuImageModel;
-use snv_infer::{CpuImageModel, InferenceDevice, SmallModel};
+use snv_infer::{CpuImageModel, ImageBatch, InferenceDevice, SmallModel};
 
 use super::files::Files;
 #[cfg(feature = "gpu")]
@@ -447,7 +447,7 @@ struct Caller<'a> {
     /// Whether reference blocks are wanted.
     blocks: bool,
     counts: Spare<AlleleCounts>,
-    images: &'a Spare<Vec<u8>>,
+    images: &'a Spare<Drawn>,
     summary: &'a Summary,
 }
 
@@ -557,7 +557,7 @@ impl Caller<'_> {
         clock.lap(Step::Drawing);
         let answers = match &self.scorer {
             Scorer::Here(model) => {
-                let answers = model.predict(&images)?;
+                let answers = model.predict(ImageBatch::new(&images.rows, &images.pixels)?);
                 self.images.give(images);
                 clock.lap(Step::MainModel);
                 Answers::Known(answers)
