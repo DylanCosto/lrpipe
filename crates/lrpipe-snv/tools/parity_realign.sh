@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Compares the ports of SSW (snv-ssw) and of the de Bruijn graph (snv-realign) with Clair3's
-# C/C++ code on random inputs: builds tools/ssw_harness.cpp and tools/dbg_harness.cpp against REALIGN_DIR (Clair3's
-# preprocess/realign; the graph needs Boost headers in BOOST_INCLUDE), then runs the opt-in
-# tests of crates/snv-ssw and crates/snv-realign.
+# C/C++ code on random inputs: builds tools/ssw_harness.cpp and tools/dbg_harness.cpp against
+# REALIGN_DIR (Clair3's preprocess/realign; the graph needs Boost headers in BOOST_INCLUDE),
+# then runs the opt-in tests of crates/snv-ssw and crates/snv-realign.
 #
 # usage: parity_realign.sh REALIGN_DIR OUTDIR [CASES]
 set -eu

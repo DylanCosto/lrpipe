@@ -9,6 +9,9 @@ lrpipe-snv was validated on GIAB samples on three platforms in two ways:
   is in none of Clair3's documented training sets), whole genome and chr20 (left out of every
   Clair3 model's training), and on HG002 chr20 for all three platforms.
 
+All of this is Clair3's calling. `--caller deepvariant` was compared with DeepVariant 1.10.0
+[on HG002](#deepvariants-calling-hg002-hifi-whole-genome-chr1-22).
+
 Run on 2026-10-27/28, at commit `282d716`, when lrpipe-snv ran the networks through libtorch, the
 same build as Clair3's. Its exact mode then wrote the same VCFs as Clair3, so its accuracy was
 Clair3's on the same reads.
@@ -203,6 +206,40 @@ false-positive SNPs and 5 more false-negative ones, and 26 more true and 33 fewe
 indels. Most of the differences come from Clair3's GPU path (pileup counts wrapping in 8 bits
 at deep sites, which lrpipe-snv reproduced in this run and no longer does) and from phasing, where one het SNP across the
 cut-off re-phases a chromosome ([README](README.md#against-clair3)).
+
+### DeepVariant's calling, HG002 HiFi, whole genome (chr1-22)
+
+`--caller deepvariant` on the GPU (L40S) and DeepVariant 1.10.0 itself (from PacBio's pipeline, on
+another machine) on the same alignment of HG002 Revio SPRQ-Nx HiFi reads, scored with hap.py and
+vcfeval on the PASS calls against GIAB v4.2.1 and against its later truth set v5.0q:
+
+| truth | variants | DeepVariant: FN | FP | F1 | lrpipe-snv: FN | FP | F1 |
+|---|---|---|---|---|---|---|---|
+| v4.2.1 | SNP | 2,430 | 1,719 | 0.999384 | 2,429 | 1,718 | 0.999384 |
+| v4.2.1 | SNP, difficult regions | 2,310 | 1,630 | 0.996795 | 2,309 | 1,629 | 0.996797 |
+| v4.2.1 | SNP, segmental duplications | 2,111 | 1,293 | 0.985908 | 2,111 | 1,293 | 0.985908 |
+| v4.2.1 | SNP, homopolymers | 102 | 153 | 0.998740 | 101 | 152 | 0.998750 |
+| v4.2.1 | SNP, tandem repeats | 54 | 191 | 0.998604 | 54 | 191 | 0.998604 |
+| v4.2.1 | INDEL | 880 | 980 | 0.998264 | 881 | 981 | 0.998263 |
+| v4.2.1 | INDEL, difficult regions | 818 | 960 | 0.997651 | 819 | 961 | 0.997649 |
+| v4.2.1 | INDEL, segmental duplications | 147 | 114 | 0.987970 | 147 | 114 | 0.987970 |
+| v4.2.1 | INDEL, homopolymers | 421 | 646 | 0.997738 | 422 | 647 | 0.997734 |
+| v4.2.1 | INDEL, tandem repeats | 225 | 219 | 0.998064 | 225 | 219 | 0.998064 |
+| v5.0q | SNP | 10,478 | 6,235 | 0.997657 | 10,476 | 6,232 | 0.997657 |
+| v5.0q | SNP, difficult regions | 10,316 | 5,693 | 0.989292 | 10,314 | 5,690 | 0.989295 |
+| v5.0q | SNP, segmental duplications | 6,050 | 2,381 | 0.963946 | 6,050 | 2,379 | 0.963955 |
+| v5.0q | SNP, homopolymers | 1,789 | 1,348 | 0.990116 | 1,788 | 1,347 | 0.990122 |
+| v5.0q | SNP, tandem repeats | 3,312 | 2,204 | 0.982248 | 3,311 | 2,202 | 0.982258 |
+| v5.0q | INDEL | 14,029 | 10,235 | 0.985871 | 14,027 | 10,235 | 0.985872 |
+| v5.0q | INDEL, difficult regions | 13,733 | 10,151 | 0.982569 | 13,731 | 10,151 | 0.982570 |
+| v5.0q | INDEL, segmental duplications | 1,679 | 837 | 0.946384 | 1,676 | 836 | 0.946472 |
+| v5.0q | INDEL, homopolymers | 8,095 | 7,393 | 0.983513 | 8,094 | 7,393 | 0.983514 |
+| v5.0q | INDEL, tandem repeats | 5,456 | 2,685 | 0.978244 | 5,455 | 2,685 | 0.978247 |
+
+In each chromosome the counts of the two are the same or differ by one (v4.2.1) or two (v5.0q).
+HG002 is a training sample of DeepVariant's PacBio model too, on chromosomes other than chr20-22
+([its documentation](https://github.com/google/deepvariant/blob/v1.10.0/docs/deepvariant-details-training-data.md)).
+What the two call differently is in the [README](README.md#agreement-with-deepvariant).
 
 ### chr20
 

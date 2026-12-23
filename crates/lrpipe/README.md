@@ -92,8 +92,8 @@ lrpipe run --config site.toml --reads HG002.bam --sample HG002 --platform hifi -
   with 16 threads, or the peak measured when it last succeeded in the same output directory plus
   15% if that is higher; a stage that was stopped or failed did not reach its peak, so what it
   measured counts only where it is higher, without the 15%. The
-  estimates are lrpipe-snv's 13 GiB on HiFi and 14.5 on ONT, the read pass's 5 on HiFi and 7 with
-  ONT's bedMethyl, `lrpipe methyl`'s CpG tables' 2.5 on HiFi, and merge-reads' 0.5 and 0.25 for
+  estimates are lrpipe-snv's 13 GiB on HiFi (17 calling as DeepVariant) and 14.5 on ONT, the read
+  pass's 5 on HiFi and 7 with ONT's bedMethyl, `lrpipe methyl`'s CpG tables' 2.5 on HiFi, and merge-reads' 0.5 and 0.25 for
   each CRAM input (it streams: 0.13 GiB measured on two BAMs of HG003 ONT chr20), with room for lrpipe-snv's peak,
   which moves by 2 GiB from run to run. Fewer threads, or a smaller genome, need less, but a
   measured peak below the estimate does not lower it.
@@ -623,6 +623,11 @@ directory, and its `resources` the files (`deepvariant_model.keras` and so on).
 As with Clair3, chr1-22, X and Y are called, or what `--regions` names, with chrX and chrY haploid
 outside the pseudo-autosomal regions in XY samples. DeepVariant by itself calls the mitochondrial
 contig too, and every contig as diploid unless told otherwise.
+
+In centromeres DeepVariant calls many more homozygous variants than Clair3 and fewer heterozygous
+ones, so lrpipe-cnv, which looks for runs of homozygous calls, reports loss of heterozygosity there:
+on HG002 HiFi 21 regions where it reports 9 with Clair3's calls, the 12 new ones all at centromeric
+satellites. The CNVs were the same with either.
 
 ## Output
 

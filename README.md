@@ -52,6 +52,7 @@ lrpipe run --config "$HOME/lrpipe-data/site.toml" --reads HG002.bam --sample HG0
 | Command | Reimplements | Agreement with the original on whole genomes |
 |---|---|---|
 | [`lrpipe snv`](https://github.com/DylanCosto/lrpipe/tree/main/crates/lrpipe-snv) | Clair3 2.0.3 | 99.98% of PASS calls (CPU); 99.78% with `--approximate` |
+| [`lrpipe snv --caller deepvariant`](https://github.com/DylanCosto/lrpipe/tree/main/crates/lrpipe-snv#deepvariant) | DeepVariant 1.10.0 on PacBio HiFi, with its networks (not included) | 99.996% of candidate sites have the same alleles, genotype and filter (GPU) |
 | [`lrpipe sv`](https://github.com/DylanCosto/lrpipe/tree/main/crates/lrpipe-sv) | Sniffles 2.8.1 | identical records, except for Sniffles2 bugs fixed on purpose |
 | [`lrpipe cnv`](https://github.com/DylanCosto/lrpipe/tree/main/crates/lrpipe-cnv) | Spectre 0.2.1 | identical VCF and BED |
 | [`lrpipe tr`](https://github.com/DylanCosto/lrpipe/tree/main/crates/lrpipe-tr) | none (own method; compared with TRGT 5.1.0) | see Accuracy |
@@ -182,5 +183,6 @@ of the same version: `lrpipe --version` and the manifests of its runs say `0.3.1
 
 ## License
 
-MIT ([LICENSE](LICENSE)), except lrpipe-snv, which is BSD-3-Clause like Clair3, the tool it ports.
+MIT ([LICENSE](LICENSE)), except lrpipe-snv, which is BSD-3-Clause like Clair3 and DeepVariant, the
+tools it ports.
 Each tool's directory lists the licences of the projects it ports.
