@@ -1,40 +1,42 @@
-//! Calls a genome on worker threads, a chunk at a time, and writes the files in order as it goes.
+//! Calls a genome a chunk at a time on many threads, and writes the files in order as it goes.
 //!
-//! A worker reads a chunk's reads once and does every step of its partitions but one: with a GPU,
-//! the images go to the thread that has it. What the networks said then goes to the thread that
-//! writes, which puts the chunks back in order, phases their partitions together and merges the
-//! calls with the reference blocks.
+//! A thread reads a chunk's reads once and calls its partitions. Some of these are hundreds of
+//! times the work of others, so a thread with nothing to do takes partitions, or some of a
+//! partition's images, off one that has them. With a GPU, the images go to the thread that has it.
+//! The chunks go to the thread that writes, which puts them back in order, waits for the GPU's
+//! answers, phases the partitions together and merges the calls with the reference blocks.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use lrpipe_reads::progress::Progress;
 use lrpipe_reads::{IndexedReads, Reference};
-use pasta::variant::Header;
-use pasta::variant::io::writer::{IndexRequest, OutputType, WriteOptions, Writer};
+use rayon::prelude::*;
 use snv_deepvariant::alleles::{AlleleCounts, AlleleSet, Candidate};
-use snv_deepvariant::assemble::{Assembler, Partition, Record};
-use snv_deepvariant::calls::{Answer, Call, Filter, Model};
+use snv_deepvariant::assemble::{Assembler, Partition};
+use snv_deepvariant::calls::{Answer, Call, Model};
 use snv_deepvariant::gvcf::{self, Block};
 use snv_deepvariant::phase_sets::ReadPhases;
 use snv_deepvariant::phasing::{self, AllelePhases};
-use snv_deepvariant::pileup::{IMAGE_BYTES, Images};
-use snv_deepvariant::reads::Reads;
+use snv_deepvariant::pileup::Images;
+use snv_deepvariant::reads::{PartitionReads, Reads};
 use snv_deepvariant::regions::{CalledContig, Interval};
 use snv_deepvariant::small_model::{Encoder, is_sure};
-use snv_deepvariant::vcf::{Contig, FileKind, Records};
+use snv_deepvariant::vcf::Contig;
 #[cfg(feature = "gpu")]
 use snv_infer::GpuImageModel;
 use snv_infer::{CpuImageModel, InferenceDevice, SmallModel};
 
-use crate::settings::RunArgs;
+use super::files::Files;
+#[cfg(feature = "gpu")]
+use super::gpu;
 
 /// The bases a chunk spans at most. A read across the border of two is read twice.
 const CHUNK_BASES: u32 = 500_000;
@@ -46,17 +48,20 @@ const MAX_GAP: u32 = 20_000;
 /// until everything before it is written.
 const AHEAD: usize = 4;
 
-/// The images a worker collects before it has them looked at.
-const BATCH: usize = 512;
+/// The images that are drawn as one piece of work, or a few more.
+const PIECE: usize = 64;
 
-/// Batches that wait for the GPU.
-const QUEUE: usize = 4;
+/// The stack of a thread: one that waits for others to finish its work takes up theirs meanwhile.
+const STACK: usize = 16 << 20;
+
+/// How long a thread that is too far ahead waits before it looks again for others' work.
+const LOOK_AGAIN: Duration = Duration::from_millis(1);
 
 /// DeepVariant's main network, where it runs.
 pub(super) enum MainModel {
-    /// On every worker.
+    /// On the threads that draw.
     Cpu(CpuImageModel),
-    /// On a GPU, for all workers.
+    /// On a GPU, for all of them.
     #[cfg(feature = "gpu")]
     Cuda(Box<GpuImageModel>),
 }
@@ -86,7 +91,7 @@ pub(super) struct Genome<'a> {
     pub(super) ids: Vec<i32>,
 }
 
-/// Neighbouring partitions of a contig, which one worker calls.
+/// Neighbouring partitions of a contig, whose reads are read together.
 #[derive(Debug)]
 struct Chunk {
     contig: usize,
@@ -167,17 +172,27 @@ impl Turns {
         self.state.lock().expect("lock poisoned")
     }
 
-    /// The next chunk, or `None` if there are no more or a thread failed.
+    /// The next chunk, or `None` if there are no more or a thread failed. A thread that is too far
+    /// ahead helps the others until it is not.
     fn take(&self) -> Option<usize> {
-        let waiting = |state: &mut State| {
+        let is_ahead = |state: &mut State| {
             !state.stopped && state.taken < self.chunks && state.taken >= state.written + self.ahead
         };
-        let mut state = self.changed.wait_while(self.state(), waiting).expect("lock poisoned");
-        if state.stopped || state.taken == self.chunks {
-            return None;
+        loop {
+            let mut state = self.state();
+            if !is_ahead(&mut state) {
+                if state.stopped || state.taken == self.chunks {
+                    return None;
+                }
+                state.taken += 1;
+                return Some(state.taken - 1);
+            }
+            drop(state);
+            if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                let waited = self.changed.wait_timeout_while(self.state(), LOOK_AGAIN, is_ahead);
+                drop(waited.expect("lock poisoned"));
+            }
         }
-        state.taken += 1;
-        Some(state.taken - 1)
     }
 
     /// One more chunk is written.
@@ -205,12 +220,8 @@ impl Turns {
     }
 }
 
-/// The time the steps took, added up over the threads.
-#[derive(Clone, Copy, Debug, Default)]
-struct Times([Duration; Step::COUNT]);
-
 #[derive(Clone, Copy, Debug)]
-enum Step {
+pub(super) enum Step {
     Reading,
     Counting,
     Phasing,
@@ -233,46 +244,84 @@ impl Step {
     ];
 }
 
-impl Times {
-    /// Adds the time since `last` to `step`, and starts the next there.
-    fn add(&mut self, step: Step, last: &mut Instant) {
-        let now = Instant::now();
-        self.0[step as usize] += now - *last;
-        *last = now;
-    }
-}
-
-/// What a run found, and what it took.
+/// What a run found, and the time its steps took, added up over the threads.
 #[derive(Debug, Default)]
 pub(super) struct Summary {
     /// Calls with a variant.
-    pub(super) variants: u64,
-    candidates: u64,
-    images: u64,
-    times: Times,
+    variants: AtomicU64,
+    candidates: AtomicU64,
+    images: AtomicU64,
+    nanoseconds: [AtomicU64; Step::COUNT],
 }
 
 impl Summary {
-    fn merge(&mut self, other: &Self) {
-        self.variants += other.variants;
-        self.candidates += other.candidates;
-        self.images += other.images;
-        for (sum, time) in self.times.0.iter_mut().zip(other.times.0) {
-            *sum += time;
-        }
+    /// The calls with a variant.
+    pub(super) fn variants(&self) -> u64 {
+        self.variants.load(Relaxed)
+    }
+
+    /// Starts to time a thread's steps.
+    pub(super) fn clock(&self) -> Clock<'_> {
+        Clock { summary: self, last: Instant::now() }
     }
 }
 
 impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} candidates, {} images; thread-seconds:", self.candidates, self.images)?;
+        let [candidates, images] = [&self.candidates, &self.images].map(|count| count.load(Relaxed));
+        write!(f, "{candidates} candidates, {images} images; thread-seconds:")?;
         for (i, (step, name)) in Step::ALL.into_iter().enumerate() {
             let separator = if i == 0 { "" } else { "," };
-            write!(f, "{separator} {name} {:.1}", self.times.0[step as usize].as_secs_f64())?;
+            let time = Duration::from_nanos(self.nanoseconds[step as usize].load(Relaxed));
+            write!(f, "{separator} {name} {:.1}", time.as_secs_f64())?;
         }
         Ok(())
     }
 }
+
+/// Times a thread's steps, one after another.
+pub(super) struct Clock<'a> {
+    summary: &'a Summary,
+    last: Instant,
+}
+
+impl Clock<'_> {
+    /// Adds the time since the last step to `step`.
+    pub(super) fn lap(&mut self, step: Step) {
+        let now = Instant::now();
+        let time = u64::try_from((now - self.last).as_nanos()).unwrap_or(u64::MAX);
+        self.summary.nanoseconds[step as usize].fetch_add(time, Relaxed);
+        self.last = now;
+    }
+}
+
+/// Buffers that no thread is using, kept so that the next to need one has it at hand.
+#[derive(Debug, Default)]
+pub(super) struct Spare<T>(Mutex<Vec<T>>);
+
+impl<T: Default> Spare<T> {
+    /// One of them, as it was left, or a new one.
+    fn take(&self) -> T {
+        self.0.lock().expect("lock poisoned").pop().unwrap_or_default()
+    }
+
+    /// Leaves `buffer` for the next to need one.
+    pub(super) fn give(&self, buffer: T) {
+        self.0.lock().expect("lock poisoned").push(buffer);
+    }
+}
+
+/// Why a thread ends early when another failed. That one says what happened.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Stopped;
+
+impl fmt::Display for Stopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("another thread stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
 
 /// A candidate, how its alleles are phased, and what the networks have said about it so far.
 #[derive(Debug)]
@@ -282,25 +331,76 @@ struct Site {
     answers: Vec<Answer>,
 }
 
-/// A partition the main network has not answered about yet.
+/// The alleles of a site the small model was not sure about.
+#[derive(Debug)]
+struct Unsure {
+    site: usize,
+    sets: Vec<AlleleSet>,
+}
+
+/// Splits `unsure` into pieces of [`PIECE`] images or a few more.
+fn pieces(unsure: &[Unsure]) -> Vec<&[Unsure]> {
+    let mut images = 0;
+    let is_together = |one: &Unsure, _: &Unsure| {
+        images += one.sets.len();
+        let is_enough = images >= PIECE;
+        if is_enough {
+            images = 0;
+        }
+        !is_enough
+    };
+    unsure.chunk_by(is_together).collect()
+}
+
+/// Images that were drawn together.
+#[derive(Debug)]
+struct Piece {
+    /// The site and the alleles each is of.
+    drawn: Vec<(usize, AlleleSet)>,
+    answers: Answers,
+}
+
+/// What the main network says about a piece's images, in their order.
+#[derive(Debug)]
+enum Answers {
+    Known(Vec<[f32; 3]>),
+    /// The GPU's, once it has them.
+    #[cfg(feature = "gpu")]
+    Awaited(Receiver<Vec<[f32; 3]>>),
+}
+
+impl Answers {
+    /// Waits for them.
+    fn get(self) -> Result<Vec<[f32; 3]>> {
+        match self {
+            Self::Known(answers) => Ok(answers),
+            #[cfg(feature = "gpu")]
+            Self::Awaited(answers) => Ok(answers.recv().map_err(|_| Stopped)?),
+        }
+    }
+}
+
+/// A partition that is called but for what the main network says.
 #[derive(Debug)]
 struct Draft {
     contig: usize,
     end: u32,
     sites: Vec<Site>,
-    /// The site and the alleles each image is of, in the order they were drawn.
-    drawn: Vec<(u32, AlleleSet)>,
+    pieces: Vec<Piece>,
     blocks: Vec<Block>,
     reads: Option<ReadPhases>,
 }
 
 impl Draft {
-    /// The partition's calls, with the main network's answers about its images.
-    fn finish(self, contig: &CalledContig, answers: &mut impl Iterator<Item = [f32; 3]>) -> Result<Partition> {
-        let Self { end, mut sites, drawn, blocks, reads, .. } = self;
-        for (site, set) in drawn {
-            let answer = answers.next().context("the main network did not answer about every image")?;
-            sites[site as usize].answers.push(Answer::new(set, Model::Main, answer));
+    /// The partition, with what the main network said about its images.
+    fn finish(self, contig: &CalledContig) -> Result<Partition> {
+        let Self { end, mut sites, pieces, blocks, reads, .. } = self;
+        for Piece { drawn, answers } in pieces {
+            let answers = answers.get()?;
+            ensure!(answers.len() == drawn.len(), "{} answers about {} images", answers.len(), drawn.len());
+            for ((site, set), answer) in drawn.into_iter().zip(answers) {
+                sites[site].answers.push(Answer::new(set, Model::Main, answer));
+            }
         }
         let call = |site: &mut Site| {
             let ploidy = contig.ploidy(site.candidate.start);
@@ -310,293 +410,151 @@ impl Draft {
     }
 }
 
-/// A chunk on which the networks have spoken.
+/// A chunk's partitions.
 struct Called {
     chunk: usize,
     drafts: Vec<Draft>,
-    /// The main network's answers, in the order of the drafts' images.
-    answers: Vec<[f32; 3]>,
 }
 
-/// What the workers send the GPU's thread.
-#[cfg_attr(not(feature = "gpu"), expect(dead_code, reason = "only a GPU has a thread of its own"))]
-enum ForGpu {
-    /// The next images of a chunk.
-    Images(usize, Vec<u8>),
-    /// The chunk itself, after all its images.
-    Chunk(usize, Vec<Draft>),
-}
-
-/// Where a worker has its images looked at.
-#[derive(Clone)]
+/// Where images are looked at.
 enum Scorer<'a> {
-    /// By itself. The chunk then goes to the thread that writes.
-    Here(&'a CpuImageModel, Sender<Called>),
-    /// By the GPU's thread, which the chunk goes to as well.
-    #[cfg_attr(not(feature = "gpu"), expect(dead_code, reason = "only a GPU has a thread of its own"))]
-    Gpu(SyncSender<ForGpu>),
+    /// On the thread that drew them.
+    Here(&'a CpuImageModel),
+    /// On a GPU.
+    #[cfg(feature = "gpu")]
+    Gpu(gpu::Queue),
 }
 
-/// A thread that calls chunks, with what it keeps between them.
-struct Worker<'a> {
+/// What the threads that call share.
+struct Caller<'a> {
     genome: &'a Genome<'a>,
     chunks: &'a [Chunk],
     bases: &'a Bases<'a>,
     small: &'a SmallModel,
     scorer: Scorer<'a>,
+    called: Sender<Called>,
     /// Whether reference blocks are wanted.
     blocks: bool,
-    source: IndexedReads,
-    reads: Reads,
-    counts: AlleleCounts,
-    features: Vec<f32>,
-    images: Vec<u8>,
-    answers: Vec<[f32; 3]>,
-    summary: Summary,
+    counts: Spare<AlleleCounts>,
+    images: &'a Spare<Vec<u8>>,
+    summary: &'a Summary,
 }
 
-impl Worker<'_> {
-    fn run(mut self, turns: &Turns) -> Result<Summary> {
-        while let Some(chunk) = turns.take() {
-            self.call(chunk)?;
+impl Caller<'_> {
+    /// Calls chunks, as one of the pool's threads, until there are no more.
+    fn run(&self, turns: &Turns) -> Result<()> {
+        let mut source = IndexedReads::open(self.genome.reads, Some(self.genome.reference))?;
+        Reads::prepare(&mut source);
+        let mut reads = Reads::default();
+        while let Some(number) = turns.take() {
+            let chunk = &self.chunks[number];
+            let contig = &self.genome.contigs[chunk.contig];
+            let bases = self.bases.of(chunk.contig)?;
+            let mut clock = self.summary.clock();
+            let [first, last] = [chunk.partitions.first(), chunk.partitions.last()].map(|p| p.expect("no empty chunk"));
+            let interval = Interval { start: first.start, end: last.end };
+            reads
+                .load(&mut source, &contig.name, interval)
+                .with_context(|| format!("reading {}:{}-{}", contig.name, interval.start + 1, interval.end))?;
+            clock.lap(Step::Reading);
+            let draft = |&partition: &Interval| self.draft(chunk.contig, partition, &reads, &bases);
+            let drafts = chunk.partitions.par_iter().map(draft).collect::<Result<_>>()?;
+            self.called.send(Called { chunk: number, drafts }).map_err(|_| Stopped)?;
         }
-        Ok(self.summary)
+        Ok(())
     }
 
-    fn call(&mut self, number: usize) -> Result<()> {
-        let chunk = &self.chunks[number];
-        let contig = &self.genome.contigs[chunk.contig];
-        let bases = self.bases.of(chunk.contig)?;
-        let mut last = Instant::now();
-        let [first, .., end] = [chunk.partitions.first(), chunk.partitions.last()].map(|p| *p.expect("no empty chunk"));
-        let interval = Interval { start: first.start, end: end.end };
-        self.reads
-            .load(&mut self.source, &contig.name, interval)
-            .with_context(|| format!("reading {}:{}-{}", contig.name, interval.start + 1, interval.end))?;
-        self.summary.times.add(Step::Reading, &mut last);
-        let mut drafts = Vec::with_capacity(chunk.partitions.len());
-        for &partition in &chunk.partitions {
-            drafts.push(self.draft(chunk.contig, partition, &bases)?);
-            if self.images.len() >= BATCH * IMAGE_BYTES {
-                self.score(number)?;
-            }
-        }
-        self.score(number)?;
-        match &self.scorer {
-            Scorer::Here(_, called) => {
-                let answers = std::mem::take(&mut self.answers);
-                called.send(Called { chunk: number, drafts, answers }).ok()
-            }
-            Scorer::Gpu(queue) => queue.send(ForGpu::Chunk(number, drafts)).ok(),
-        }
-        .context("another thread stopped")
-    }
-
-    /// Has the main network look at the images so far.
-    fn score(&mut self, chunk: usize) -> Result<()> {
-        if self.images.is_empty() {
-            return Ok(());
-        }
-        match &self.scorer {
-            Scorer::Here(model, _) => {
-                let mut last = Instant::now();
-                self.answers.extend(model.predict(&self.images)?);
-                self.images.clear();
-                self.summary.times.add(Step::MainModel, &mut last);
-                Ok(())
-            }
-            Scorer::Gpu(queue) => {
-                let images = std::mem::take(&mut self.images);
-                queue.send(ForGpu::Images(chunk, images)).ok().context("the GPU's thread stopped")
-            }
-        }
-    }
-
-    /// Everything that is called in `partition` but what the main network has to say, whose images
-    /// are added to the worker's.
-    fn draft(&mut self, number: usize, partition: Interval, bases: &[u8]) -> Result<Draft> {
+    /// Calls `partition` of a contig but for what the main network says.
+    fn draft(&self, number: usize, partition: Interval, reads: &Reads, bases: &[u8]) -> Result<Draft> {
         let contig = &self.genome.contigs[number];
-        let times = &mut self.summary.times;
-        let mut last = Instant::now();
-        let reads = self.reads.of_partition(partition);
+        let mut clock = self.summary.clock();
+        let reads = reads.of_partition(partition);
         let padded = partition.padded(contig.len);
-        self.counts.count(padded, &reads, bases);
-        let candidates = self.counts.candidates(&reads, bases);
+        let mut counts = self.counts.take();
+        counts.count(padded, &reads, bases);
+        let candidates = counts.candidates(&reads, bases);
         let mut blocks = Vec::new();
         if self.blocks {
-            let within = self.counts.depths().skip((partition.start - padded.start) as usize).take(partition.len());
+            let within = counts.depths().skip((partition.start - padded.start) as usize).take(partition.len());
             gvcf::blocks(partition.start, within, bases, &mut blocks, |position| contig.ploidy(position));
         }
-        times.add(Step::Counting, &mut last);
+        self.counts.give(counts);
+        clock.lap(Step::Counting);
 
         let phasing = phasing::phase(&candidates, &reads);
         let phases = phasing.as_ref().map(|phasing| &phasing.reads[..]);
         let read_phases = phases.filter(|_| !reads.is_empty()).map(|phases| ReadPhases::new(&reads, phases));
-        times.add(Step::Phasing, &mut last);
+        clock.lap(Step::Phasing);
 
-        let alleles = |i: usize| phasing.as_ref().map(|phasing| phasing.candidates[i].clone());
-        let within = |candidate: &Candidate| (partition.start..partition.end).contains(&candidate.start);
-        let candidates: Vec<(Candidate, Option<AllelePhases>)> = candidates
-            .into_iter()
-            .enumerate()
-            .filter(|(_, candidate)| within(candidate))
-            .map(|(i, candidate)| (candidate, alleles(i)))
-            .collect();
-        self.features.clear();
-        for (candidate, _) in &candidates {
-            let encoder = Encoder::new(candidate, phases);
-            AlleleSet::all(candidate.alternates.len()).for_each(|set| encoder.write(set, &mut self.features));
+        let mut features = Vec::new();
+        let mut sites: Vec<Site> = Vec::with_capacity(candidates.len());
+        for (i, candidate) in candidates.into_iter().enumerate() {
+            if (partition.start..partition.end).contains(&candidate.start) {
+                let encoder = Encoder::new(&candidate, phases);
+                AlleleSet::all(candidate.alternates.len()).for_each(|set| encoder.write(set, &mut features));
+                let phases = phasing.as_ref().map(|phasing| phasing.candidates[i].clone());
+                sites.push(Site { candidate, phases, answers: Vec::new() });
+            }
         }
-        let mut answers = self.small.predict(&self.features)?.into_iter();
-        times.add(Step::SmallModel, &mut last);
-
-        let mut images = Images::new(&reads, phases, bases);
-        let mut sites = Vec::with_capacity(candidates.len());
-        let mut drawn = Vec::new();
-        for (mut candidate, phases) in candidates {
-            let mut sure = Vec::new();
-            let mut unsure = Vec::new();
+        let mut answers = self.small.predict(&features)?.into_iter();
+        let mut unsure = Vec::new();
+        for (i, Site { candidate, answers: sure, .. }) in sites.iter_mut().enumerate() {
+            let mut sets = Vec::new();
             for (set, answer) in AlleleSet::all(candidate.alternates.len()).zip(&mut answers) {
-                if is_sure(&candidate, set, &answer) {
+                if is_sure(candidate, set, &answer) {
                     sure.push(Answer::new(set, Model::Small, answer));
                 } else {
-                    unsure.push(set);
+                    sets.push(set);
                 }
             }
-            if !unsure.is_empty() {
-                images.draw(&candidate, &unsure, &mut self.images);
-                drawn.extend(unsure.iter().map(|&set| (sites.len() as u32, set)));
+            if !sets.is_empty() {
+                unsure.push(Unsure { site: i, sets });
             }
+        }
+        clock.lap(Step::SmallModel);
+
+        let draw = |unsure| self.draw(unsure, &sites, &reads, phases, bases);
+        let pieces = pieces(&unsure).into_par_iter().map(draw).collect::<Result<_>>()?;
+        for Site { candidate, .. } in &mut sites {
             // What only the steps so far needed.
             candidate.support = Vec::new();
             candidate.context = Vec::new();
-            sites.push(Site { candidate, phases, answers: sure });
         }
-        times.add(Step::Drawing, &mut last);
-        self.summary.candidates += sites.len() as u64;
-        self.summary.images += drawn.len() as u64;
-        Ok(Draft { contig: number, end: partition.end, sites, drawn, blocks, reads: read_phases })
+        self.summary.candidates.fetch_add(sites.len() as u64, Relaxed);
+        Ok(Draft { contig: number, end: partition.end, sites, pieces, blocks, reads: read_phases })
     }
-}
 
-/// Has the GPU look at the images as they come, and passes the chunks on with its answers.
-#[cfg(feature = "gpu")]
-fn score_on_gpu(model: &mut GpuImageModel, queue: Receiver<ForGpu>, called: Sender<Called>) -> Result<Summary> {
-    let mut summary = Summary::default();
-    let mut answers: HashMap<usize, Vec<[f32; 3]>> = HashMap::new();
-    for message in queue {
-        match message {
-            ForGpu::Images(chunk, images) => {
-                let mut last = Instant::now();
-                answers.entry(chunk).or_default().extend(model.predict(&images)?);
-                summary.times.add(Step::MainModel, &mut last);
-            }
-            ForGpu::Chunk(chunk, drafts) => {
-                let answers = answers.remove(&chunk).unwrap_or_default();
-                called.send(Called { chunk, drafts, answers }).ok().context("the writing thread stopped")?;
-            }
+    /// Draws the images of `unsure`, some of a partition's `sites`, and has them looked at.
+    fn draw(
+        &self,
+        unsure: &[Unsure],
+        sites: &[Site],
+        reads: &PartitionReads<'_>,
+        phases: Option<&[u8]>,
+        bases: &[u8],
+    ) -> Result<Piece> {
+        let mut clock = self.summary.clock();
+        let mut images = self.images.take();
+        images.clear();
+        let mut drawing = Images::new(reads, phases, bases);
+        let mut drawn = Vec::new();
+        for &Unsure { site, ref sets } in unsure {
+            drawing.draw(&sites[site].candidate, sets, &mut images);
+            drawn.extend(sets.iter().map(|&set| (site, set)));
         }
-    }
-    Ok(summary)
-}
-
-/// A VCF or gVCF that is being written, in a directory of its own until it is complete.
-struct File {
-    kind: FileKind,
-    writer: Writer,
-    records: Records,
-    path: PathBuf,
-    /// Where it belongs.
-    destination: PathBuf,
-}
-
-/// The index beside a file.
-fn index(path: &Path) -> PathBuf {
-    path.with_added_extension("tbi")
-}
-
-impl File {
-    fn create(path: PathBuf, destination: PathBuf, header: &Header, kind: FileKind, threads: usize) -> Result<Self> {
-        let options = WriteOptions { output_type: OutputType::VcfBgzf, level: None, threads };
-        let context = || format!("writing {}", path.display());
-        let mut writer = Writer::create(Some(&path), &options).with_context(context)?;
-        writer.request_index(IndexRequest { path: index(&path), min_shift: 0 })?;
-        writer.write_header(header).with_context(context)?;
-        Ok(Self { kind, writer, records: Records::default(), path, destination })
-    }
-
-    /// Writes the records there are.
-    fn write(&mut self, header: &Header) -> Result<()> {
-        self.writer
-            .write_spans(header, &self.records.text, &self.records.spans)
-            .with_context(|| format!("writing {}", self.path.display()))?;
-        self.records.clear();
-        Ok(())
-    }
-
-    fn finish(self) -> Result<()> {
-        self.writer.finish().with_context(|| format!("writing {}", self.path.display()))?;
-        for (from, to) in [(&self.path, &self.destination), (&index(&self.path), &index(&self.destination))] {
-            fs::rename(from, to).with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
-        }
-        Ok(())
-    }
-}
-
-/// The files a run writes.
-pub(super) struct Files {
-    header: Header,
-    vcf: File,
-    gvcf: Option<File>,
-    /// Whether the VCF has the candidates that turned out not to be variants too.
-    all_calls: bool,
-    variants: u64,
-}
-
-impl Files {
-    /// Creates the files `args` ask for in the directory `tmp`, to be moved to `--output` once they
-    /// are complete.
-    pub(super) fn create(args: &RunArgs, tmp: &Path, header: &str, threads: usize) -> Result<Self> {
-        let header = Header::parse(header.as_bytes()).map_err(|e| anyhow!("the VCF header: {e}"))?;
-        // Compression is a small part of the work, but on one thread it would hold up the rest.
-        let threads = threads.div_ceil(4);
-        let file = |name: &str, kind| File::create(tmp.join(name), args.output.join(name), &header, kind, threads);
-        let vcf = file("merge_output.vcf.gz", FileKind::Vcf)?;
-        let gvcf = args.gvcf.on().then(|| file("merge_output.gvcf.gz", FileKind::Gvcf)).transpose()?;
-        Ok(Self { vcf, gvcf, all_calls: args.print_ref_calls, header, variants: 0 })
-    }
-
-    /// Adds a record of `contig`, which has these `bases`.
-    fn push(&mut self, contig: Contig<'_>, bases: &[u8], record: Record<'_>) {
-        match record {
-            Record::Call(call) => {
-                let is_variant = call.filter == Filter::Pass;
-                self.variants += u64::from(is_variant);
-                if self.all_calls || is_variant {
-                    self.vcf.records.push_call(contig, call, self.vcf.kind);
-                }
-                if let Some(gvcf) = &mut self.gvcf {
-                    gvcf.records.push_call(contig, call, gvcf.kind);
-                }
+        self.summary.images.fetch_add(drawn.len() as u64, Relaxed);
+        clock.lap(Step::Drawing);
+        let answers = match &self.scorer {
+            Scorer::Here(model) => {
+                let answers = model.predict(&images)?;
+                self.images.give(images);
+                clock.lap(Step::MainModel);
+                Answers::Known(answers)
             }
-            Record::Block(block) => {
-                if let Some(gvcf) = &mut self.gvcf {
-                    gvcf.records.push_block(contig, &block, bases[block.interval.start as usize]);
-                }
-            }
-        }
-    }
-
-    /// Writes the records there are.
-    fn write(&mut self) -> Result<()> {
-        self.vcf.write(&self.header)?;
-        self.gvcf.as_mut().map_or(Ok(()), |gvcf| gvcf.write(&self.header))
-    }
-
-    fn finish(mut self) -> Result<()> {
-        self.write()?;
-        self.vcf.finish()?;
-        self.gvcf.map_or(Ok(()), File::finish)
+            #[cfg(feature = "gpu")]
+            Scorer::Gpu(queue) => Answers::Awaited(queue.ask(images)?),
+        };
+        Ok(Piece { drawn, answers })
     }
 }
 
@@ -607,32 +565,33 @@ fn write(
     turns: &Turns,
     called: Receiver<Called>,
     mut files: Files,
+    summary: &Summary,
     progress: &Progress,
-) -> Result<Summary> {
-    let mut summary = Summary::default();
-    let mut waiting: BTreeMap<usize, Called> = BTreeMap::new();
+) -> Result<()> {
+    let mut waiting: BTreeMap<usize, Vec<Draft>> = BTreeMap::new();
     let mut written = 0;
     let mut assembler = Assembler::default();
     // The bases of the contigs that records may still be of: the last one's and the one before.
     let mut held: BTreeMap<usize, Arc<Vec<u8>>> = BTreeMap::new();
-    for chunk in called {
-        waiting.insert(chunk.chunk, chunk);
-        while let Some(Called { drafts, answers, .. }) = waiting.remove(&written) {
-            let mut last = Instant::now();
-            let mut answers = answers.into_iter();
+    for Called { chunk, drafts } in called {
+        waiting.insert(chunk, drafts);
+        while let Some(drafts) = waiting.remove(&written) {
             for draft in drafts {
                 let contig = draft.contig;
                 if let Entry::Vacant(entry) = held.entry(contig) {
                     entry.insert(bases.of(contig)?);
                 }
-                let partition = draft.finish(&genome.contigs[contig], &mut answers)?;
+                let partition = draft.finish(&genome.contigs[contig])?;
+                let mut clock = summary.clock();
                 assembler.push(partition, |i, record| files.push(genome.contig(i), &held[&i], record));
                 held.retain(|&i, _| i >= contig);
+                clock.lap(Step::Writing);
             }
+            let mut clock = summary.clock();
             files.write()?;
             written += 1;
             turns.wrote_one();
-            summary.times.add(Step::Writing, &mut last);
+            clock.lap(Step::Writing);
             let share = written as f64 / turns.chunks as f64;
             progress.report(share, &format!("calling: {written} of {} chunks", turns.chunks));
         }
@@ -640,10 +599,10 @@ fn write(
     // Without the chunks of a thread that failed the files are left as they are, incomplete.
     if written == turns.chunks {
         assembler.finish(|i, record| files.push(genome.contig(i), &held[&i], record));
-        summary.variants = files.variants;
+        summary.variants.store(files.variants, Relaxed);
         files.finish()?;
     }
-    Ok(summary)
+    Ok(())
 }
 
 impl Genome<'_> {
@@ -653,7 +612,7 @@ impl Genome<'_> {
     }
 }
 
-/// Calls `genome` on `workers` threads, besides the GPU's and the one that writes `files`.
+/// Calls `genome` on `threads` threads, besides the GPU's and the one that writes `files`.
 ///
 /// # Errors
 ///
@@ -663,65 +622,43 @@ pub(super) fn call(
     small: &SmallModel,
     main: &mut MainModel,
     files: Files,
-    workers: usize,
+    threads: usize,
     progress: &Progress,
 ) -> Result<Summary> {
     let chunks = &chunks(genome.contigs)[..];
-    let turns = &Turns::new(chunks.len(), AHEAD * workers);
+    let turns = &Turns::new(chunks.len(), AHEAD * threads);
     let bases = &Bases { genome, loaded: Mutex::default() };
-    let blocks = files.gvcf.is_some();
+    let images = &Spare::default();
+    let summary = Summary::default();
+    let blocks = files.has_blocks();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(STACK).build()?;
     progress.mark(0.0, &format!("calling: 0 of {} chunks", chunks.len()));
-    std::thread::scope(|scope| {
+    let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let summary = &summary;
         let (called, to_write) = mpsc::channel();
-        // In the order their errors matter: one thread's failure is why those after it fail.
-        let mut threads =
-            vec![scope.spawn(move || turns.work(|| write(genome, bases, turns, to_write, files, progress)))];
-        let scorer = match main {
-            MainModel::Cpu(model) => Scorer::Here(model, called),
+        let writer =
+            scope.spawn(move || turns.work(|| write(genome, bases, turns, to_write, files, summary, progress)));
+        let (scorer, gpu) = match main {
+            MainModel::Cpu(model) => (Scorer::Here(model), None),
             #[cfg(feature = "gpu")]
             MainModel::Cuda(model) => {
-                let (images, queue) = mpsc::sync_channel(QUEUE);
-                threads.push(scope.spawn(move || turns.work(|| score_on_gpu(model, queue, called))));
-                Scorer::Gpu(images)
+                let (queue, requests) = gpu::Queue::new();
+                let work = move || turns.work(|| gpu::score(model, &requests, images, summary));
+                (Scorer::Gpu(queue), Some(scope.spawn(work)))
             }
         };
-        for _ in 0..workers {
-            let scorer = scorer.clone();
-            threads.push(scope.spawn(move || {
-                turns.work(|| {
-                    let mut source = IndexedReads::open(genome.reads, Some(genome.reference))?;
-                    Reads::prepare(&mut source);
-                    let worker = Worker {
-                        genome,
-                        chunks,
-                        bases,
-                        small,
-                        scorer,
-                        blocks,
-                        source,
-                        reads: Reads::default(),
-                        counts: AlleleCounts::default(),
-                        features: Vec::new(),
-                        images: Vec::new(),
-                        answers: Vec::new(),
-                        summary: Summary::default(),
-                    };
-                    worker.run(turns)
-                })
-            }));
-        }
-        // The workers' own keep the queues open.
-        drop(scorer);
-        let mut summary = Ok(Summary::default());
-        for thread in threads {
-            let found = thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            if let Ok(sum) = &mut summary {
-                match found {
-                    Ok(found) => sum.merge(&found),
-                    Err(e) => summary = Err(e),
-                }
-            }
-        }
-        summary
-    })
+        let counts = Spare::default();
+        let caller = Caller { genome, chunks, bases, small, scorer, called, blocks, counts, images, summary };
+        let mut results = pool.broadcast(|_| turns.work(|| caller.run(turns)));
+        // The caller's own keep the queues open.
+        drop(caller);
+        let join = |thread: std::thread::ScopedJoinHandle<'_, Result<()>>| {
+            thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        };
+        results.extend([Some(writer), gpu].into_iter().flatten().map(join));
+        results
+    });
+    let (stopped, failed): (Vec<_>, Vec<_>) =
+        results.into_iter().filter_map(Result::err).partition(anyhow::Error::is::<Stopped>);
+    failed.into_iter().chain(stopped).next().map_or(Ok(summary), Err)
 }

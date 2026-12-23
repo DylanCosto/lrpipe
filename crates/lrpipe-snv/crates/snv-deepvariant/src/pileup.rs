@@ -21,7 +21,10 @@ pub const WIDTH: usize = 147;
 pub const CHANNELS: usize = 10;
 
 /// The bytes of an image: rows of columns of channels.
-pub const IMAGE_BYTES: usize = HEIGHT * WIDTH * CHANNELS;
+pub const IMAGE_BYTES: usize = HEIGHT * ROW_BYTES;
+
+/// The bytes of one of its rows.
+const ROW_BYTES: usize = WIDTH * CHANNELS;
 
 /// The columns before the candidate's.
 const BEFORE: u32 = (WIDTH / 2) as u32;
@@ -455,25 +458,33 @@ fn write(
     second: Option<&Differences>,
     out: &mut Vec<u8>,
 ) {
-    let end = out.len() + IMAGE_BYTES;
-    let beside = |differences: Option<&Differences>| if differences.is_some() { SAME } else { 0 };
-    for _ in 0..REFERENCE_ROWS {
-        for &base in reference {
-            out.extend_from_slice(&reference_pixel(base).to_le_bytes());
-            out.extend_from_slice(&[beside(first), beside(second)]);
-        }
-    }
+    let from = out.len();
+    out.resize(from + IMAGE_BYTES, 0);
+    let (top, read_rows) = out[from..].split_at_mut(REFERENCE_ROWS * ROW_BYTES);
+    let beside = |differences: Option<&Differences>| [if differences.is_some() { SAME } else { 0 }; WIDTH];
+    let (own, others) = top.split_at_mut(ROW_BYTES);
+    write_row(own, &reference.map(reference_pixel), 0, &beside(first), &beside(second));
+    others.as_chunks_mut::<ROW_BYTES>().0.iter_mut().for_each(|row| row.copy_from_slice(own));
+
     let row_of = |differences: Option<&Differences>, i: usize| differences.and_then(|d| d.get(i)).copied();
     let count = rows.len().max(first.map_or(0, Vec::len)).max(second.map_or(0, Vec::len));
-    for i in 0..count {
-        let (supports, pixels) = rows.get(i).copied().unwrap_or((None, [0; WIDTH]));
+    for (i, out) in read_rows.as_chunks_mut::<ROW_BYTES>().0.iter_mut().enumerate().take(count) {
+        let (supports, pixels) = rows.get(i).map_or((None, &[0; WIDTH]), |(supports, pixels)| (*supports, pixels));
         let support = if supports.is_some_and(|allele| set.contains(allele)) { YES } else { NO };
-        let (first, second) = (row_of(first, i).unwrap_or([0; WIDTH]), row_of(second, i).unwrap_or([0; WIDTH]));
-        for ((pixel, first), second) in pixels.into_iter().zip(first).zip(second) {
-            let support = if pixel == 0 { 0 } else { Pixel::from(support) << SUPPORT_SHIFT };
-            out.extend_from_slice(&(pixel | support).to_le_bytes());
-            out.extend_from_slice(&[first, second]);
-        }
+        let [first, second] = [first, second].map(|differences| row_of(differences, i).unwrap_or([0; WIDTH]));
+        write_row(out, pixels, support, &first, &second);
     }
-    out.resize(end, 0);
+}
+
+/// Writes a row of `pixels` whose read supports the alleles asked about as `support` tells, beside
+/// how it differs from their haplotypes.
+fn write_row(out: &mut [u8], pixels: &[Pixel; WIDTH], support: u8, first: &[u8; WIDTH], second: &[u8; WIDTH]) {
+    let support = Pixel::from(support) << SUPPORT_SHIFT;
+    let pixels = pixels.iter().zip(first).zip(second);
+    for (out, ((&pixel, &first), &second)) in out.as_chunks_mut::<CHANNELS>().0.iter_mut().zip(pixels) {
+        // Where the read has no base, all is black.
+        let pixel = if pixel == 0 { 0 } else { pixel | support };
+        out[..8].copy_from_slice(&pixel.to_le_bytes());
+        [out[8], out[9]] = [first, second];
+    }
 }

@@ -2,6 +2,9 @@
 //! 1.10.0 calls them, with the networks it comes with (the crate `snv-deepvariant` has its steps).
 
 mod calling;
+mod files;
+#[cfg(feature = "gpu")]
+mod gpu;
 
 use std::collections::HashMap;
 use std::fs;
@@ -18,8 +21,9 @@ use snv_infer::{InferenceDevice, SmallModel};
 
 use crate::contigs::{bed_rows, fai_contigs};
 use crate::pipeline::{check_files, check_values, clear_previous_run, remove_intermediate};
-use crate::settings::{GenderArg, GpuWait, Platform, RunArgs};
-use calling::{Files, Genome, MainModel};
+use crate::settings::{GenderArg, Platform, RunArgs};
+use calling::{Genome, MainModel};
+use files::Files;
 
 /// The file of a model directory that says how it wants to be used.
 const MODEL_SETTINGS: &str = "model.example_info.json";
@@ -64,11 +68,7 @@ fn model_settings() -> Value {
 pub(crate) fn run(args: &RunArgs) -> Result<()> {
     let started = Instant::now();
     check_options(args)?;
-    let device = match args.device {
-        InferenceDevice::Cpu if args.use_gpu => InferenceDevice::Cuda(0),
-        device => device,
-    };
-    prepare_device(args, device)?;
+    let device = prepare_device(args)?;
     check_files(args)?;
     let bed = check_values(args)?;
     let small_model = small_model_path(args)?;
@@ -104,7 +104,7 @@ pub(crate) fn run(args: &RunArgs) -> Result<()> {
     let genome = Genome { reads: &args.bam, reference: &reference, contigs: &contigs, ids };
     let summary = calling::call(&genome, &small, &mut main, files, threads, &progress)?;
     log::info!("{summary}");
-    log::info!("{} variants in {} ({:.1?})", summary.variants, args.output.display(), started.elapsed());
+    log::info!("{} variants in {} ({:.1?})", summary.variants(), args.output.display(), started.elapsed());
     remove_intermediate(args, &tmp)?;
     progress.report(1.0, "done");
     Ok(())
@@ -154,24 +154,29 @@ fn check_options(args: &RunArgs) -> Result<()> {
     Ok(())
 }
 
-/// Fails if `device` cannot run DeepVariant's main network, and sets up the one that can.
-fn prepare_device(args: &RunArgs, device: InferenceDevice) -> Result<()> {
+/// The device to run DeepVariant's main network on, set up for it.
+fn prepare_device(args: &RunArgs) -> Result<InferenceDevice> {
+    let device = match args.device {
+        InferenceDevice::Cpu if args.use_gpu => InferenceDevice::Cuda(0),
+        device => device,
+    };
     match device {
-        InferenceDevice::Cpu => Ok(()),
+        InferenceDevice::Cpu => {}
         #[cfg(not(feature = "gpu"))]
         InferenceDevice::Cuda(_) => bail!("this build has no GPU calling (--device cuda:N needs the `gpu` feature)"),
         #[cfg(feature = "gpu")]
-        InferenceDevice::Cuda(device) => {
+        InferenceDevice::Cuda(i) => {
             if let Some(nvrtc) = &args.nvrtc {
                 snv_infer::use_nvrtc(nvrtc)?;
             }
-            if args.gpu_wait == GpuWait::Block && !snv_infer::block_while_waiting(device) {
+            if args.gpu_wait == crate::settings::GpuWait::Block && !snv_infer::block_while_waiting(i) {
                 log::warn!("--gpu-wait block: could not set the CUDA runtime's blocking wait; waiting on a core");
             }
-            snv_infer::check_cuda_device(device).context("checking --device")
+            snv_infer::check_cuda_device(i).context("checking --device")?;
         }
         _ => bail!("--caller deepvariant runs on the CPU or a CUDA GPU: give --device cpu or cuda:N"),
     }
+    Ok(device)
 }
 
 /// `--small-model-path`, or where DeepVariant's image has the small model that goes with the model.
