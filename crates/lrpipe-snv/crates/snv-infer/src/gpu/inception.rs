@@ -11,8 +11,8 @@ use std::sync::Arc;
 use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, PushKernelArg};
 
 use super::{
-    Activation, Address, Buffer, DeviceConv, DeviceDense, DevicePointer, Direction, Gpu, Maps, NULL, Rounding, Staging,
-    backend,
+    Activation, Address, Buffer, DeviceConv, DeviceDense, DevicePointer, Direction, Gpu, Maps, NULL, Networks,
+    Rounding, Staging, backend,
 };
 use crate::Error;
 use crate::inception::{
@@ -126,7 +126,7 @@ impl GpuImageModel {
     /// As [`CpuImageModel::load`](crate::CpuImageModel::load), and if the CUDA driver or NVRTC is
     /// missing, the device does not exist, or the kernels cannot be compiled or the weights copied.
     pub fn load(path: &Path, device: usize) -> Result<Self, Error> {
-        Self::on(Network::load(path)?, Gpu::new(device)?)
+        Self::on(Network::load(path)?, Gpu::new(device, Networks::DeepVariant)?)
     }
 
     /// `network` on `gpu`.

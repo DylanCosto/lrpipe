@@ -4,7 +4,7 @@ use std::path::Path;
 
 use cudarc::driver::{CudaSlice, PushKernelArg};
 
-use super::{Activation, Address, Buffer, DeviceDense, Direction, Gpu, Rounding, Staging, backend};
+use super::{Activation, Address, Buffer, DeviceDense, Direction, Gpu, Networks, Rounding, Staging, backend};
 use crate::cpu::CpuPileupModel;
 use crate::cpu::pileup::BiLstm;
 use crate::{Error, PILEUP_OUTPUTS, PILEUP_POSITIONS, PILEUP_TENSOR_LEN, PileupModel};
@@ -73,14 +73,14 @@ impl GpuPileupModel {
 
     /// The network of `cpu` on CUDA device `device`.
     pub(crate) fn from_cpu(cpu: &CpuPileupModel, device: usize) -> Result<Self, Error> {
-        Self::on(cpu, Gpu::new(device)?)
+        Self::on(cpu, Gpu::new(device, Networks::Clair3)?)
     }
 
     /// The network of `cpu` with its kernels compiled for compute capability `capability`, older
     /// than device `device`'s, as on an older GPU.
     #[cfg(test)]
     pub(crate) fn compiled_for(cpu: &CpuPileupModel, device: usize, capability: (i32, i32)) -> Result<Self, Error> {
-        Self::on(cpu, Gpu::compiled_for(device, capability)?)
+        Self::on(cpu, Gpu::compiled_for(device, Networks::Clair3, capability)?)
     }
 
     /// The network of `cpu` on `gpu`.

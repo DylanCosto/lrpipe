@@ -305,11 +305,34 @@ __device__ __forceinline__ void gemm128(const Lhs& lhs, const float* __restrict_
         CALL(lhs, b, out, ldc, scale, bias, residual, m, n, s.kh * s.kw * s.c, act, round);               \
     }
 
-DENSE_GEMM(gemm_128x128, (gemm128<128, false>))
-DENSE_GEMM(gemm_128x64, (gemm128<64, false>))
+// Compiling the products takes most of the time that opening a GPU for the first time takes. With
+// FOR_IMAGES those that DeepVariant's network does not use are left empty: Clair3's, and those of
+// the cores that its convolutions do not run on. The host never launches them then.
+template <typename... Arguments>
+__device__ void none(Arguments...) {
+    __trap();
+}
+#define COMPILED(...) (__VA_ARGS__)
+#define LEFT_EMPTY(...) (none)
+#if !defined(FOR_IMAGES)
+#define CLAIR3 COMPILED
+#define CUDA_CORES COMPILED
+#define TENSOR_CORES COMPILED
+#elif __CUDA_ARCH__ >= 800
+#define CLAIR3 LEFT_EMPTY
+#define CUDA_CORES LEFT_EMPTY
+#define TENSOR_CORES COMPILED
+#else
+#define CLAIR3 LEFT_EMPTY
+#define CUDA_CORES COMPILED
+#define TENSOR_CORES LEFT_EMPTY
+#endif
+
+DENSE_GEMM(gemm_128x128, CLAIR3(gemm128<128, false>))
+DENSE_GEMM(gemm_128x64, CLAIR3(gemm128<64, false>))
 DENSE_GEMM(gemm_64x32, (gemm<64, 32, false>))
-CONV_GEMM(conv_128x128, float, (gemm128<128, true>))
-CONV_GEMM(conv_128x64, float, (gemm128<64, true>))
+CONV_GEMM(conv_128x128, float, CUDA_CORES(gemm128<128, true>))
+CONV_GEMM(conv_128x64, float, CUDA_CORES(gemm128<64, true>))
 CONV_GEMM(conv_image_128x64, unsigned char, (gemm128<64, true, unsigned char>))
 
 // ---- TF32 tensor cores (Ampere, 8.0, and later): the products libtorch's cuDNN runs on them. ----
@@ -424,11 +447,11 @@ __device__ __forceinline__ void gemm_tf32(const Lhs& lhs, const float* __restric
     }
 }
 
-DENSE_GEMM(gemm_tf32_128x128, (gemm_tf32<128, false>))
-DENSE_GEMM(gemm_tf32_128x64, (gemm_tf32<64, false>))
-CONV_GEMM(conv_tf32_128x128, float, (gemm_tf32<128, true>))
-CONV_GEMM(conv_tf32_128x64, float, (gemm_tf32<64, true>))
-CONV_GEMM(conv_tf32_128x32, float, (gemm_tf32<32, true>))
+DENSE_GEMM(gemm_tf32_128x128, CLAIR3(gemm_tf32<128, false>))
+DENSE_GEMM(gemm_tf32_128x64, CLAIR3(gemm_tf32<64, false>))
+CONV_GEMM(conv_tf32_128x128, float, TENSOR_CORES(gemm_tf32<128, true>))
+CONV_GEMM(conv_tf32_128x64, float, TENSOR_CORES(gemm_tf32<64, true>))
+CONV_GEMM(conv_tf32_128x32, float, TENSOR_CORES(gemm_tf32<32, true>))
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 

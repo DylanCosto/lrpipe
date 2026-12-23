@@ -14,6 +14,9 @@
 //! way here (the products of TF32 values are exact in `float32`, so only the order of the sums
 //! differs), and the recurrent products and dense layers stay `float32`, as in libtorch. There is
 //! no faster arithmetic on the GPU: [`Precision::Mixed`](crate::Precision::Mixed) is the CPU's.
+//!
+//! DeepVariant's network for images ([`GpuImageModel`]) follows TensorFlow's arithmetic in the same
+//! way: the first convolution is `float32`, the others round their operands to TF32.
 
 mod full_alignment;
 mod inception;
@@ -82,18 +85,35 @@ fn backend(err: impl std::fmt::Display) -> Error {
     Error::Backend { message: format!("CUDA: {err}") }
 }
 
-/// The kernels compiled for one compute capability, kept for the life of the process.
-fn compiled(capability: (i32, i32)) -> Result<String, Error> {
-    static PTX: OnceLock<((i32, i32), Result<String, String>)> = OnceLock::new();
+/// The networks that the kernels are compiled for. The products that they do not use are left empty:
+/// compiling them all takes three times as long as those of DeepVariant's network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Networks {
+    Clair3,
+    DeepVariant,
+}
+
+/// What the kernels are compiled for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Target {
+    networks: Networks,
+    /// The compute capability.
+    capability: (i32, i32),
+}
+
+/// The kernels compiled for one target, kept for the life of the process.
+fn compiled(target: Target) -> Result<String, Error> {
+    static PTX: OnceLock<(Target, Result<String, String>)> = OnceLock::new();
     let compile = || {
-        let options = CompileOptions {
-            options: vec![format!("--gpu-architecture=compute_{}{}", capability.0, capability.1)],
-            ..CompileOptions::default()
-        };
+        let mut options = vec![format!("--gpu-architecture=compute_{}{}", target.capability.0, target.capability.1)];
+        if target.networks == Networks::DeepVariant {
+            options.push("--define-macro=FOR_IMAGES".to_owned());
+        }
+        let options = CompileOptions { options, ..CompileOptions::default() };
         cudarc::nvrtc::compile_ptx_with_opts(SOURCE, options).map(|ptx| ptx.to_src()).map_err(|e| format!("{e:?}"))
     };
-    let (compiled_for, ptx) = PTX.get_or_init(|| (capability, compile()));
-    if *compiled_for == capability {
+    let (compiled_for, ptx) = PTX.get_or_init(|| (target, compile()));
+    if *compiled_for == target {
         ptx.clone().map_err(|e| Error::Backend { message: format!("compiling the GPU kernels: {e}") })
     } else {
         compile().map_err(|e| Error::Backend { message: format!("compiling the GPU kernels: {e}") })
@@ -252,23 +272,23 @@ pub(crate) struct Gpu {
 }
 
 impl Gpu {
-    /// Opens CUDA device `device` and compiles the kernels for it.
-    fn new(device: usize) -> Result<Self, Error> {
-        Self::open(device, None)
+    /// Opens CUDA device `device` and compiles the kernels of `networks` for it.
+    fn new(device: usize, networks: Networks) -> Result<Self, Error> {
+        Self::open(device, networks, None)
     }
 
     /// Opens CUDA device `device` and compiles the kernels for an older compute capability than
     /// its own, as on an older GPU (the driver runs code compiled for older ones).
     #[cfg(test)]
-    pub(crate) fn compiled_for(device: usize, capability: (i32, i32)) -> Result<Self, Error> {
-        Self::open(device, Some(capability))
+    fn compiled_for(device: usize, networks: Networks, capability: (i32, i32)) -> Result<Self, Error> {
+        Self::open(device, networks, Some(capability))
     }
 
-    /// Opens CUDA device `device`, with the kernels compiled for `target` (its own compute
-    /// capability when `None`).
-    fn open(device: usize, target: Option<(i32, i32)>) -> Result<Self, Error> {
-        let (ctx, capability) = usable_device(device, target)?;
-        let ptx = compiled(capability)?;
+    /// Opens CUDA device `device`, with the kernels compiled for `capability` (its own when
+    /// `None`).
+    fn open(device: usize, networks: Networks, capability: Option<(i32, i32)>) -> Result<Self, Error> {
+        let (ctx, capability) = usable_device(device, capability)?;
+        let ptx = compiled(Target { networks, capability })?;
         let module = ctx.load_module(Ptx::from_src(ptx)).map_err(backend)?;
         let f = |name: &str| module.load_function(name).map_err(backend);
         let kernels = Kernels {

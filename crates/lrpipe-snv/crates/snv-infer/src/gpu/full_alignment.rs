@@ -4,7 +4,7 @@ use std::path::Path;
 
 use cudarc::driver::PushKernelArg;
 
-use super::{Activation, Buffer, DeviceConv, DeviceDense, Direction, Gpu, Maps, NULL, Staging, backend};
+use super::{Activation, Buffer, DeviceConv, DeviceDense, Direction, Gpu, Maps, NULL, Networks, Staging, backend};
 use crate::cpu::CpuFullAlignmentModel;
 use crate::{
     Error, FULL_ALIGNMENT_DEPTH, FULL_ALIGNMENT_OUTPUTS, FULL_ALIGNMENT_POSITIONS, FullAlignmentModel,
@@ -62,7 +62,7 @@ impl GpuFullAlignmentModel {
 
     /// The network of `cpu` on CUDA device `device`.
     pub(crate) fn from_cpu(cpu: &CpuFullAlignmentModel, device: usize) -> Result<Self, Error> {
-        Self::on(cpu, Gpu::new(device)?)
+        Self::on(cpu, Gpu::new(device, Networks::Clair3)?)
     }
 
     /// The network of `cpu` with its kernels compiled for compute capability `capability`, older
@@ -73,7 +73,7 @@ impl GpuFullAlignmentModel {
         device: usize,
         capability: (i32, i32),
     ) -> Result<Self, Error> {
-        Self::on(cpu, Gpu::compiled_for(device, capability)?)
+        Self::on(cpu, Gpu::compiled_for(device, Networks::Clair3, capability)?)
     }
 
     /// The network of `cpu` on `gpu`.
