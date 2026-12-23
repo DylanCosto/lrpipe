@@ -89,8 +89,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut source = IndexedReads::open(Path::new(reads_path), Some(&reference))?;
     Reads::prepare(&mut source);
     let interval = Interval { start: start.parse()?, end: end.parse()? };
-    let mut all = Reads::default();
-    all.load(&mut source, contig, interval)?;
 
     let open = |stage: &str| File::create(format!("{prefix}.{stage}.tsv")).map(BufWriter::new);
     let (mut reads_out, mut counts_out, mut gvcf_out) = (open("reads")?, open("counts")?, open("gvcf")?);
@@ -102,9 +100,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         [from, ..] => Some(vec![Interval { start: from.parse()?, end: len }]),
     };
     let called = CalledContig { name: contig.clone(), len, intervals: vec![interval], haploid_but };
+    let partitions: Vec<Interval> = called.partitions().collect();
+    let mut all = Reads::default();
+    all.load(&mut source, contig, &partitions)?;
     let mut counts = AlleleCounts::default();
-    for (partition, n) in called.partitions().zip(1..) {
-        let reads = all.of_partition(partition);
+    for (i, &partition) in partitions.iter().enumerate() {
+        let n = i + 1;
+        let reads = all.of_partition(i);
         for i in 0..reads.len() {
             let read = reads.get(i);
             writeln!(

@@ -453,28 +453,28 @@ impl Caller<'_> {
             let contig = &self.genome.contigs[chunk.contig];
             let bases = self.bases.of(chunk.contig)?;
             let mut clock = self.summary.clock();
-            let [first, last] = [chunk.partitions.first(), chunk.partitions.last()].map(|p| p.expect("no empty chunk"));
-            let interval = Interval { start: first.start, end: last.end };
-            reads
-                .load(&mut source, &contig.name, interval)
-                .with_context(|| format!("reading {}:{}-{}", contig.name, interval.start + 1, interval.end))?;
+            reads.load(&mut source, &contig.name, &chunk.partitions).with_context(|| {
+                let [first, last] = [chunk.partitions.first(), chunk.partitions.last()].map(|p| p.expect("not empty"));
+                format!("reading {}:{}-{}", contig.name, first.start + 1, last.end)
+            })?;
             clock.lap(Step::Reading);
-            let draft = |&partition: &Interval| self.draft(chunk.contig, partition, &reads, &bases);
-            let drafts = chunk.partitions.par_iter().map(draft).collect::<Result<_>>()?;
+            let draft = |(i, &partition): (usize, &Interval)| {
+                self.draft(chunk.contig, partition, &reads.of_partition(i), &bases)
+            };
+            let drafts = chunk.partitions.par_iter().enumerate().map(draft).collect::<Result<_>>()?;
             self.called.send(Called { chunk: number, drafts }).map_err(|_| Stopped)?;
         }
         Ok(())
     }
 
-    /// Calls `partition` of a contig but for what the main network says.
-    fn draft(&self, number: usize, partition: Interval, reads: &Reads, bases: &[u8]) -> Result<Draft> {
+    /// Calls `partition` of a contig, from its `reads`, but for what the main network says.
+    fn draft(&self, number: usize, partition: Interval, reads: &PartitionReads<'_>, bases: &[u8]) -> Result<Draft> {
         let contig = &self.genome.contigs[number];
         let mut clock = self.summary.clock();
-        let reads = reads.of_partition(partition);
         let padded = partition.padded(contig.len);
         let mut counts = self.counts.take();
-        counts.count(padded, &reads, bases);
-        let candidates = counts.candidates(&reads, bases);
+        counts.count(padded, reads, bases);
+        let candidates = counts.candidates(reads, bases);
         let mut blocks = Vec::new();
         if self.blocks {
             let within = counts.depths().skip((partition.start - padded.start) as usize).take(partition.len());
@@ -483,9 +483,9 @@ impl Caller<'_> {
         self.counts.give(counts);
         clock.lap(Step::Counting);
 
-        let phasing = phasing::phase(&candidates, &reads);
+        let phasing = phasing::phase(&candidates, reads);
         let phases = phasing.as_ref().map(|phasing| &phasing.reads[..]);
-        let read_phases = phases.filter(|_| !reads.is_empty()).map(|phases| ReadPhases::new(&reads, phases));
+        let read_phases = phases.filter(|_| !reads.is_empty()).map(|phases| ReadPhases::new(reads, phases));
         clock.lap(Step::Phasing);
 
         let mut features = Vec::new();
@@ -515,7 +515,7 @@ impl Caller<'_> {
         }
         clock.lap(Step::SmallModel);
 
-        let draw = |unsure| self.draw(unsure, &sites, &reads, phases, bases);
+        let draw = |unsure| self.draw(unsure, &sites, reads, phases, bases);
         let pieces = pieces(&unsure).into_par_iter().map(draw).collect::<Result<_>>()?;
         for Site { candidate, .. } in &mut sites {
             // What only the steps so far needed.

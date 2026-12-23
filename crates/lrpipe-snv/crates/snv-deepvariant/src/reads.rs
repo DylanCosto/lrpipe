@@ -1,4 +1,4 @@
-//! The aligned reads of a stretch of a contig, decoded once for every partition they lie in.
+//! The aligned reads of a stretch of a contig, decoded once for the partitions they lie in.
 
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io;
@@ -14,6 +14,10 @@ const MAX_READS: usize = 1500;
 
 /// The seed DeepVariant draws each partition's sample with.
 const SAMPLE_SEED: u32 = 609_314_161;
+
+/// The bytes of bases a stretch of a contig may leave room for in memory for the next one. Where a
+/// genome's repeats are aligned to one place, a stretch can have many times those of others.
+const KEPT_ROOM: usize = 64 << 20;
 
 /// The lowest mapping quality a read is used with.
 const MIN_MAPPING_QUALITY: u8 = 1;
@@ -103,14 +107,46 @@ pub struct Read<'a> {
     pub supplementary: bool,
 }
 
-/// The reads DeepVariant uses of those overlapping a stretch of a contig, in the file's order.
+/// The reads DeepVariant uses in some partitions of a contig, in the file's order.
 #[derive(Clone, Debug, Default)]
 pub struct Reads {
+    partitions: Vec<Sample>,
     reads: Vec<Stored>,
     seq: Vec<u8>,
     qual: Vec<u8>,
     ops: Vec<CigarOp>,
     names: Vec<u8>,
+}
+
+/// The reads of a partition: all that overlap it, or a sample of [`MAX_READS`] when there are more,
+/// drawn while they are read, so that the others need not be kept.
+#[derive(Clone, Debug)]
+struct Sample {
+    partition: Interval,
+    /// The places of the chosen reads among those kept.
+    chosen: Vec<u32>,
+    /// How many overlapped it so far.
+    seen: u32,
+    random: Option<NumpyRandom>,
+}
+
+impl Sample {
+    fn new(partition: Interval) -> Self {
+        Self { partition, chosen: Vec::new(), seen: 0, random: None }
+    }
+
+    /// Whether the next read that overlaps the partition is chosen, for now; if so, it will be kept
+    /// at `place`.
+    fn choose(&mut self, place: u32) -> bool {
+        self.seen += 1;
+        if self.chosen.len() < MAX_READS {
+            self.chosen.push(place);
+            return true;
+        }
+        let random = self.random.get_or_insert_with(|| NumpyRandom::new(SAMPLE_SEED));
+        let replaced = self.chosen.get_mut(random.below(self.seen) as usize);
+        replaced.map(|chosen| *chosen = place).is_some()
+    }
 }
 
 /// The two bases of each packed byte, as htslib spells them.
@@ -135,7 +171,7 @@ impl Reads {
         });
     }
 
-    /// Replaces these reads with those of `contig` overlapping `interval`.
+    /// Replaces these reads with those of some `partitions` of `contig`, which are in order.
     ///
     /// Duplicates, reads that failed the sequencer's checks, secondary alignments, unmapped reads
     /// and those of mapping quality 0 are left out, as are a pair's reads on different contigs
@@ -144,13 +180,18 @@ impl Reads {
     /// # Errors
     ///
     /// If the reads cannot be read, or one has no base qualities.
-    pub fn load(&mut self, source: &mut IndexedReads, contig: &str, interval: Interval) -> io::Result<()> {
+    pub fn load(&mut self, source: &mut IndexedReads, contig: &str, partitions: &[Interval]) -> io::Result<()> {
+        self.partitions.clear();
+        self.partitions.extend(partitions.iter().map(|&partition| Sample::new(partition)));
         self.reads.clear();
-        self.seq.clear();
-        self.qual.clear();
+        for bytes in [&mut self.seq, &mut self.qual] {
+            bytes.clear();
+            bytes.shrink_to(KEPT_ROOM);
+        }
         self.ops.clear();
         self.names.clear();
-        source.query(contig, i64::from(interval.start), i64::from(interval.end), |record| self.push(record))
+        let [Some(first), Some(last)] = [partitions.first(), partitions.last()] else { return Ok(()) };
+        source.query(contig, i64::from(first.start), i64::from(last.end), |record| self.push(record))
     }
 
     fn push(&mut self, record: &bam::Record) -> io::Result<()> {
@@ -171,13 +212,8 @@ impl Reads {
         let Some(start) = record.alignment_start().transpose()? else { return Ok(()) };
         let start = (usize::from(start) - 1) as u32;
         let name = record.name().map_or(&[][..], |name| name.as_ref());
-
         let sequence = record.sequence();
-        let (seq_at, len) = (self.seq.len(), sequence.len());
-        let packed = sequence.as_bytes();
-        self.seq.reserve(len + 1);
-        self.seq.extend(packed.iter().flat_map(|&byte| BASES[usize::from(byte)]));
-        self.seq.truncate(seq_at + len);
+        let len = sequence.len();
         let quality = record.quality_scores();
         let quality = quality.as_bytes();
         if quality.len() != len || (len > 0 && quality[0] == 0xff) {
@@ -189,7 +225,6 @@ impl Reads {
                 ),
             ));
         }
-        self.qual.extend_from_slice(quality);
 
         let ops_at = self.ops.len();
         let mut covered = 0;
@@ -214,13 +249,31 @@ impl Reads {
                 _ => self.ops.push(CigarOp { kind, len }),
             }
         }
+        let end = start + covered.max(1);
 
+        let place = self.reads.len() as u32;
+        let mut is_chosen = false;
+        for sample in &mut self.partitions {
+            if start < sample.partition.end && end > sample.partition.start {
+                is_chosen |= sample.choose(place);
+            }
+        }
+        if !is_chosen {
+            self.ops.truncate(ops_at);
+            return Ok(());
+        }
+
+        let seq_at = self.seq.len();
+        self.seq.reserve(len + 1);
+        self.seq.extend(sequence.as_bytes().iter().flat_map(|&byte| BASES[usize::from(byte)]));
+        self.seq.truncate(seq_at + len);
+        self.qual.extend_from_slice(quality);
         let name_at = self.names.len();
         self.names.extend_from_slice(name);
         let number = u8::from(flags.is_segmented() && !flags.is_first_segment());
         self.reads.push(Stored {
             start,
-            end: start + covered.max(1),
+            end,
             seq: (seq_at, len as u32),
             ops: (ops_at, (self.ops.len() - ops_at) as u32),
             name: (name_at, name.len() as u32),
@@ -233,25 +286,8 @@ impl Reads {
         Ok(())
     }
 
-    /// The number of reads.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.reads.len()
-    }
-
-    /// Whether there are none.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.reads.is_empty()
-    }
-
-    /// Read `i`.
-    ///
-    /// # Panics
-    ///
-    /// If there are not so many reads.
-    #[must_use]
-    pub fn get(&self, i: u32) -> Read<'_> {
+    /// Read `i` of those kept.
+    fn get(&self, i: u32) -> Read<'_> {
         fn part<T>(all: &[T], (at, len): (usize, u32)) -> &[T] {
             &all[at..at + len as usize]
         }
@@ -271,29 +307,16 @@ impl Reads {
         }
     }
 
-    /// The reads of a partition, in the order DeepVariant holds them: those overlapping it, or a
+    /// The reads of partition `i`, in the order DeepVariant holds them: those overlapping it, or a
     /// sample of 1,500 when there are more.
+    ///
+    /// # Panics
+    ///
+    /// If there are not so many partitions.
     #[must_use]
-    pub fn of_partition(&self, partition: Interval) -> PartitionReads<'_> {
-        let mut chosen: Vec<u32> = Vec::new();
-        let mut random = None;
-        let mut seen = 0;
-        for (i, read) in self.reads.iter().enumerate() {
-            if read.end <= partition.start || read.start >= partition.end {
-                continue;
-            }
-            seen += 1;
-            if chosen.len() < MAX_READS {
-                chosen.push(i as u32);
-                continue;
-            }
-            let place = random.get_or_insert_with(|| NumpyRandom::new(SAMPLE_SEED)).below(seen);
-            if let Some(chosen) = chosen.get_mut(place as usize) {
-                *chosen = i as u32;
-            }
-        }
-        let last_named = self.last_named(&chosen);
-        PartitionReads { reads: self, chosen, last_named }
+    pub fn of_partition(&self, i: usize) -> PartitionReads<'_> {
+        let chosen = &self.partitions[i].chosen;
+        PartitionReads { reads: self, chosen, last_named: self.last_named(chosen) }
     }
 
     /// For each of `chosen`, the last of them with its name and number, or nothing when all names
@@ -325,7 +348,7 @@ impl Reads {
 #[derive(Clone, Debug)]
 pub struct PartitionReads<'a> {
     reads: &'a Reads,
-    chosen: Vec<u32>,
+    chosen: &'a [u32],
     last_named: Option<Vec<u32>>,
 }
 
