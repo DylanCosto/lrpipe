@@ -2355,8 +2355,10 @@ name = "snv-deepvariant"
 version = "0.3.1"
 dependencies = [
  "lrpipe-reads",
+ "md-5",
  "pasta",
  "snv-infer",
+ "snv-ssw",
  "thiserror 2.0.21",
 ]
 
@@ -2447,6 +2449,7 @@ dependencies = [
  "rayon",
  "snv-mpileup",
  "snv-pileup",
+ "snv-ssw",
  "thiserror 2.0.21",
 ]
 
@@ -2457,6 +2460,10 @@ dependencies = [
  "flate2",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "snv-ssw"
+version = "0.3.1"
 
 [[package]]
 name = "spin"

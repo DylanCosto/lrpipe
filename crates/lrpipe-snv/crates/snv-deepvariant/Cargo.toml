@@ -10,9 +10,11 @@ publish = false
 [dependencies]
 lrpipe-reads.workspace = true
 pasta.workspace = true
+snv-ssw.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+md-5.workspace = true
 snv-infer.workspace = true
 
 [lints.rust]

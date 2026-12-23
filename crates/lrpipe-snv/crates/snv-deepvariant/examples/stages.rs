@@ -10,9 +10,11 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use lrpipe_reads::{IndexedReads, Reference};
+use md5::{Digest as _, Md5};
 use snv_deepvariant::alleles::{AlleleCounts, AlleleSet, Candidate, Supports};
 use snv_deepvariant::gvcf;
 use snv_deepvariant::phasing;
+use snv_deepvariant::pileup::{IMAGE_BYTES, Images};
 use snv_deepvariant::reads::{PartitionReads, Reads};
 use snv_deepvariant::regions::{CalledContig, Interval};
 use snv_deepvariant::small_model::{self, Encoder};
@@ -91,7 +93,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let open = |stage: &str| File::create(format!("{prefix}.{stage}.tsv")).map(BufWriter::new);
     let (mut reads_out, mut counts_out, mut gvcf_out) = (open("reads")?, open("counts")?, open("gvcf")?);
     let (mut candidates_out, mut support_out) = (open("candidates")?, open("support")?);
-    let (mut phases_out, mut small_out) = (open("phases")?, open("small")?);
+    let (mut phases_out, mut small_out, mut images_out) = (open("phases")?, open("small")?, open("images")?);
     let called = CalledContig { name: contig.clone(), len: bases.len() as u32, intervals: vec![interval] };
     let mut counts = AlleleCounts::default();
     for (partition, n) in called.partitions().zip(1..) {
@@ -137,6 +139,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                 join(p.iter().map(|p| format!("{:08x}", p.to_bits())), ","),
                 join(x, ",")
             )?;
+        }
+        let mut images = Images::new(&reads, phasing.as_ref().map(|p| &p.reads[..]), &bases);
+        let mut probabilities = probabilities.iter();
+        for c in candidates.iter().filter(within) {
+            let mut unsure: Vec<AlleleSet> = AlleleSet::all(c.alternates.len()).collect();
+            unsure.retain(|&set| !probabilities.next().is_some_and(|p| small_model::is_sure(c, set, p)));
+            if unsure.is_empty() {
+                continue;
+            }
+            let mut drawn = Vec::new();
+            images.draw(c, &unsure, &mut drawn);
+            for (set, image) in unsure.iter().zip(drawn.as_chunks::<IMAGE_BYTES>().0) {
+                let digest: String = Md5::digest(image).iter().map(|byte| format!("{byte:02x}")).collect();
+                writeln!(images_out, "{}\t{}\t{digest}", c.start, join(set.alleles(), ","))?;
+            }
         }
         for (i, c) in candidates.iter().enumerate() {
             if !(partition.start..partition.end).contains(&c.start) {

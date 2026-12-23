@@ -47,6 +47,20 @@ pub struct CigarOp {
     pub len: u32,
 }
 
+impl CigarOp {
+    /// The reference bases it covers.
+    #[must_use]
+    pub fn on_reference(self) -> u32 {
+        if matches!(self.kind, OpKind::Match | OpKind::Deletion | OpKind::Skip) { self.len } else { 0 }
+    }
+
+    /// The read's bases it covers.
+    #[must_use]
+    pub fn on_read(self) -> u32 {
+        if matches!(self.kind, OpKind::Match | OpKind::Insertion | OpKind::SoftClip) { self.len } else { 0 }
+    }
+}
+
 /// One alignment's fixed-size fields, and where its bases, operations and name are.
 #[derive(Clone, Debug)]
 struct Stored {
@@ -193,9 +207,7 @@ impl Reads {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, format!("CIGAR operation {other}")));
                 }
             };
-            if matches!(kind, OpKind::Match | OpKind::Deletion | OpKind::Skip) {
-                covered += len;
-            }
+            covered += CigarOp { kind, len }.on_reference();
             match self.ops[ops_at..].last_mut() {
                 Some(last) if last.kind == OpKind::Match && kind == OpKind::Match => last.len += len,
                 _ => self.ops.push(CigarOp { kind, len }),

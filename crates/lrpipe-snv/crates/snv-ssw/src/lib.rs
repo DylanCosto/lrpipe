@@ -1,7 +1,8 @@
-//! Port of the Striped Smith-Waterman library the original bundles (`preprocess/realign/ssw.c`
-//! and `ssw_cpp.cpp`), as `StripedSmithWaterman::Aligner` with its default scores uses it.
-//! The library is Mengyao Zhao's, copyright Boston College, under the MIT license: its notice is
-//! in `lrpipe-snv/LICENSE-SSW`.
+//! Port of the Striped Smith-Waterman library, as `StripedSmithWaterman::Aligner` runs it: the
+//! release Clair3 bundles (`preprocess/realign/ssw.c` and `ssw_cpp.cpp`, with its default scores)
+//! in [`Aligner::align`], and release 1.2.5, which DeepVariant builds with (and calls with the same
+//! scores), in [`Aligner::align_1_2_5`]. The library is Mengyao Zhao's, copyright Boston College,
+//! under the MIT license: its notice is in `lrpipe-snv/LICENSE-SSW`.
 //!
 //! The striped kernels are reproduced rather than replaced by a textbook dynamic programme:
 //! their lazy-F loop does not update `E` after correcting `H`, so scores and end positions
@@ -55,6 +56,22 @@ pub struct Alignment {
     pub cigar: String,
 }
 
+/// What release 1.2.5 finds for a query. Its aligned part's operations are `M`, `I` and `D`; the
+/// bases before `query_begin` and after `query_end` are clipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAlignment {
+    /// `sw_score`.
+    pub score: u16,
+    /// `ref_begin`, 0-based.
+    pub ref_begin: u32,
+    /// `query_begin`, 0-based.
+    pub query_begin: u32,
+    /// `query_end`, 0-based: the last base aligned.
+    pub query_end: u32,
+    /// `cigar` without its clips, its `=` and `X` as one `M`.
+    pub ops: Vec<(u8, u32)>,
+}
+
 /// An `Aligner` with a reference set (`SetReferenceSequence`).
 #[derive(Debug, Clone)]
 pub struct Aligner {
@@ -87,6 +104,39 @@ impl Aligner {
         alignment.cigar = match_mismatch_cigar(&alignment, &raw.cigar, &self.reference, &query);
         Some(alignment)
     }
+
+    /// Release 1.2.5's `Aligner::Align(query, Filter(), &alignment)`, or `None` where it aligns
+    /// nothing or reports a failure: when the backward pass does not reach the score of the
+    /// forward one, or the traceback leaves the band.
+    pub fn align_1_2_5(&self, query: &[u8]) -> Option<LocalAlignment> {
+        if self.reference.is_empty() || query.is_empty() {
+            return None;
+        }
+        let query: Vec<i8> = query.iter().map(|&b| translate(b)).collect();
+        let ends = Ends::find(&query, &self.reference, &self.matrix);
+        if ends.score == 0 || ends.score > ends.backward_score {
+            return None;
+        }
+        let mut ops = ends.trace(&query, &self.reference, &self.matrix, Release::V1_2_5)?;
+        // A traceback that starts in a gap leaves an empty match behind it.
+        ops.retain(|&(_, len)| len > 0);
+        Some(LocalAlignment {
+            score: ends.score,
+            ref_begin: ends.ref_begin as u32,
+            query_begin: ends.read_begin as u32,
+            query_end: ends.read_end as u32,
+            ops,
+        })
+    }
+}
+
+/// The releases whose tracebacks differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Release {
+    /// The one Clair3 bundles.
+    Bundled,
+    /// 1.2.5.
+    V1_2_5,
 }
 
 /// `s_align`, without the second-best fields the original never reads.
@@ -887,54 +937,92 @@ use neon::{sw_byte, sw_word};
 #[cfg(target_arch = "x86_64")]
 use sse2::{sw_byte, sw_word};
 
-/// `ssw_init(read, ..., score_size = 2)` then `ssw_align(..., flag = 0x0f, 0, 32767, maskLen)`.
-fn ssw_align(read: &[i8], reference: &[i8], matrix: &[i8; N * N], _mask_len: i32) -> RawAlignment {
-    let bias = matrix.iter().map(|&v| v.min(0)).min().unwrap_or(0).unsigned_abs();
-    let ref_len = reference.len() as i32;
-    let read_len = read.len() as i32;
-    let byte_profile =
-        |r: &[i8]| profile(r, matrix, 16, |v| v.map_or(bias, |s| (i16::from(s) + i16::from(bias)) as u8));
-    let word_profile = |r: &[i8]| profile(r, matrix, 8, |v| v.map_or(0, i16::from));
-    let mut word = false;
-    let mut best = sw_byte(reference, false, ref_len, read_len, &byte_profile(read), u8::MAX, bias);
-    if best.score == 255 {
-        best = sw_word(reference, false, ref_len, read_len, &word_profile(read), u16::MAX);
-        word = true;
-    }
-    let (score1, ref_end1, read_end1) = (best.score, best.reference, best.read);
-
-    // The beginning: align the reversed read prefix backwards from the end.
-    let reversed: Vec<i8> = (0..=read_end1).rev().map(|i| read[i as usize]).collect();
-    let back = if word {
-        sw_word(reference, true, ref_end1 + 1, read_end1 + 1, &word_profile(&reversed), score1)
-    } else {
-        sw_byte(reference, true, ref_end1 + 1, read_end1 + 1, &byte_profile(&reversed), score1 as u8, bias)
-    };
-    let ref_begin1 = back.reference;
-    let read_begin1 = read_end1 - back.read;
-
-    if ref_begin1 < 0 || read_begin1 < 0 {
-        // Nothing aligned (score 0): the C code runs the banded alignment on `ref - 1`, one
-        // base before the reference, which gives a single `M`.
-        return RawAlignment { score1, ref_begin1, ref_end1, read_begin1, read_end1, cigar: vec![(b'M', 1)] };
-    }
-    let sub_ref = (ref_end1 - ref_begin1 + 1) as usize;
-    let sub_read = (read_end1 - read_begin1 + 1) as usize;
-    let band_width = (sub_ref as i32 - sub_read as i32).abs() + 1;
-    let cigar = banded_sw(
-        &reference[ref_begin1 as usize..],
-        &read[read_begin1 as usize..],
-        sub_ref,
-        sub_read,
-        i32::from(score1),
-        band_width,
-        matrix,
-    );
-    RawAlignment { score1, ref_begin1, ref_end1, read_begin1, read_end1, cigar }
+/// Where the best alignment starts and ends, and its score on the way there and back.
+struct Ends {
+    score: u16,
+    backward_score: u16,
+    ref_begin: i32,
+    ref_end: i32,
+    read_begin: i32,
+    read_end: i32,
 }
 
-/// `banded_sw`: the traceback of the best alignment, widening the band until it reaches
-/// `score`.
+impl Ends {
+    /// The first two passes of `ssw_align`: the best score and where it ends, then, over the
+    /// reversed read prefix, where it begins.
+    fn find(read: &[i8], reference: &[i8], matrix: &[i8; N * N]) -> Self {
+        let bias = matrix.iter().map(|&v| v.min(0)).min().unwrap_or(0).unsigned_abs();
+        let ref_len = reference.len() as i32;
+        let read_len = read.len() as i32;
+        let byte_profile =
+            |r: &[i8]| profile(r, matrix, 16, |v| v.map_or(bias, |s| (i16::from(s) + i16::from(bias)) as u8));
+        let word_profile = |r: &[i8]| profile(r, matrix, 8, |v| v.map_or(0, i16::from));
+        let mut word = false;
+        let mut best = sw_byte(reference, false, ref_len, read_len, &byte_profile(read), u8::MAX, bias);
+        if best.score == 255 {
+            best = sw_word(reference, false, ref_len, read_len, &word_profile(read), u16::MAX);
+            word = true;
+        }
+        let (score, ref_end, read_end) = (best.score, best.reference, best.read);
+
+        // The beginning: align the reversed read prefix backwards from the end.
+        let reversed: Vec<i8> = (0..=read_end).rev().map(|i| read[i as usize]).collect();
+        let back = if word {
+            sw_word(reference, true, ref_end + 1, read_end + 1, &word_profile(&reversed), score)
+        } else {
+            sw_byte(reference, true, ref_end + 1, read_end + 1, &byte_profile(&reversed), score as u8, bias)
+        };
+        Self {
+            score,
+            backward_score: back.score,
+            ref_begin: back.reference,
+            ref_end,
+            read_begin: read_end - back.read,
+            read_end,
+        }
+    }
+
+    /// The last pass of `ssw_align`: the operations between the ends.
+    fn trace(&self, read: &[i8], reference: &[i8], matrix: &[i8; N * N], release: Release) -> Option<Vec<(u8, u32)>> {
+        let sub_ref = (self.ref_end - self.ref_begin + 1) as usize;
+        let sub_read = (self.read_end - self.read_begin + 1) as usize;
+        let band_width = (sub_ref as i32 - sub_read as i32).abs() + 1;
+        banded_sw(
+            &reference[self.ref_begin as usize..],
+            &read[self.read_begin as usize..],
+            sub_ref,
+            sub_read,
+            i32::from(self.score),
+            band_width,
+            matrix,
+            release,
+        )
+    }
+}
+
+/// `ssw_init(read, ..., score_size = 2)` then `ssw_align(..., flag = 0x0f, 0, 32767, maskLen)`.
+fn ssw_align(read: &[i8], reference: &[i8], matrix: &[i8; N * N], _mask_len: i32) -> RawAlignment {
+    let ends = Ends::find(read, reference, matrix);
+    let cigar = if ends.ref_begin < 0 || ends.read_begin < 0 {
+        // Nothing aligned (score 0): the C code runs the banded alignment on `ref - 1`, one
+        // base before the reference, which gives a single `M`.
+        vec![(b'M', 1)]
+    } else {
+        ends.trace(read, reference, matrix, Release::Bundled).expect("SSW trace back error")
+    };
+    RawAlignment {
+        score1: ends.score,
+        ref_begin1: ends.ref_begin,
+        ref_end1: ends.ref_end,
+        read_begin1: ends.read_begin,
+        read_end1: ends.read_end,
+        cigar,
+    }
+}
+
+/// `banded_sw`: the traceback of the best alignment, widening the band until it reaches `score`
+/// or, in 1.2.5, holds everything. `None` is that function's "Trace back error".
+#[expect(clippy::too_many_arguments, reason = "the C function's own")]
 fn banded_sw(
     reference: &[i8],
     read: &[i8],
@@ -943,7 +1031,8 @@ fn banded_sw(
     score: i32,
     mut band_width: i32,
     matrix: &[i8; N * N],
-) -> Vec<(u8, u32)> {
+    release: Release,
+) -> Option<Vec<(u8, u32)>> {
     let (gap_o, gap_e) = (i32::from(GAP_OPEN), i32::from(GAP_EXTEND));
     let mut direction: Vec<i8>;
     let mut width_d;
@@ -1006,38 +1095,44 @@ fn banded_sw(
             h_b[1..=u].copy_from_slice(&h_c[1..=u]);
         }
         band_width *= 2;
-        if max >= score {
+        if max >= score || (release == Release::V1_2_5 && band_width as usize > ref_len.max(read_len)) {
             break;
         }
     }
     band_width /= 2;
 
-    // Traceback from the end of both sequences.
+    // Traceback from the end of both sequences. 1.2.5 goes on along the first base of the read,
+    // and stops at the first of the reference.
     let (mut i, mut j) = (read_len as i32 - 1, ref_len as i32 - 1);
     let mut e = 0u32;
-    let mut line = width_d * i as usize * 3;
+    let mut line = width_d as isize * i as isize * 3;
     let (mut op, mut prev_op) = (b'M', b'M');
     let mut matrix_id = 2;
     let mut cigar: Vec<(u8, u32)> = Vec::new();
-    while i > 0 {
-        match direction[line + set_d(band_width, i, j, matrix_id)] {
+    let goes_on = |i: i32, j: i32| match release {
+        Release::Bundled => i > 0,
+        Release::V1_2_5 => i >= 0 && j > 0,
+    };
+    while goes_on(i, j) {
+        let cell = line + (j - (i - band_width).max(0)) as isize * 3 + matrix_id;
+        match usize::try_from(cell).ok().and_then(|cell| direction.get(cell)).copied().unwrap_or(0) {
             1 => {
                 i -= 1;
                 j -= 1;
                 matrix_id = 2;
-                line -= width_d * 3;
+                line -= width_d as isize * 3;
                 op = b'M';
             }
             2 => {
                 i -= 1;
                 matrix_id = 0;
-                line -= width_d * 3;
+                line -= width_d as isize * 3;
                 op = b'I';
             }
             3 => {
                 i -= 1;
                 matrix_id = 2;
-                line -= width_d * 3;
+                line -= width_d as isize * 3;
                 op = b'I';
             }
             4 => {
@@ -1050,7 +1145,7 @@ fn banded_sw(
                 matrix_id = 2;
                 op = b'D';
             }
-            other => unreachable!("SSW trace back error: {other}"),
+            _ => return None,
         }
         if op == prev_op {
             e += 1;
@@ -1067,7 +1162,7 @@ fn banded_sw(
         cigar.push((b'M', 1));
     }
     cigar.reverse();
-    cigar
+    Some(cigar)
 }
 
 /// `ConvertAlignment` then `CalculateNumberMismatch`: soft clips around the traceback, with
@@ -1229,6 +1324,71 @@ mod tests {
             }
         }
         assert_eq!(checked, 16_000);
+    }
+
+    /// The `M`, `I` and `D` operations of a cigar with `=` and `X`.
+    fn operations(cigar: &str) -> Vec<(u8, u32)> {
+        let mut ops: Vec<(u8, u32)> = Vec::new();
+        for part in cigar.split_inclusive(|c: char| !c.is_ascii_digit()) {
+            let (len, op) = part.split_at(part.len() - 1);
+            let len: u32 = len.parse().expect("a length");
+            let op = if matches!(op, "=" | "X") { b'M' } else { op.as_bytes()[0] };
+            match ops.last_mut() {
+                Some(last) if last.0 == op => last.1 += len,
+                _ if op == b'S' => {}
+                _ => ops.push((op, len)),
+            }
+        }
+        ops
+    }
+
+    /// The two releases differ only where the bundled one goes on widening its band, or its
+    /// traceback runs past an end: not on reads that resemble the reference.
+    #[test]
+    fn releases_agree_on_reads_of_the_reference() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for _ in 0..2000 {
+            let reference: Vec<u8> = (0..1 + next(300)).map(|_| b"ACGT"[next(4)]).collect();
+            let start = next(reference.len());
+            let mut read = reference[start..start + 1 + next(reference.len() - start)].to_vec();
+            for _ in 0..next(6) {
+                let at = next(read.len());
+                let edit = next(3);
+                if edit == 0 {
+                    read[at] = b"ACGT"[next(4)];
+                } else if edit == 1 {
+                    read.insert(at, b"ACGT"[next(4)]);
+                } else if read.len() > 1 {
+                    read.remove(at);
+                }
+            }
+            let aligner = Aligner::new(&reference);
+            let bundled = aligner.align(&read).expect("neither is empty");
+            let Some(new) = aligner.align_1_2_5(&read) else {
+                assert_eq!(bundled.score, 0);
+                continue;
+            };
+            assert_eq!(
+                (bundled.score, bundled.ref_begin as u32, bundled.query_begin as u32, bundled.query_end as u32),
+                (new.score, new.ref_begin, new.query_begin, new.query_end)
+            );
+            assert_eq!(operations(&bundled.cigar), new.ops);
+        }
+    }
+
+    #[test]
+    fn release_1_2_5_leaves_out_clips_and_finds_nothing_in_n() {
+        let aligner = Aligner::new(b"GGGGGACGTTCGTACGTAAAAA");
+        let a = aligner.align_1_2_5(b"CCACGTACGTACGT").expect("aligned");
+        assert_eq!((a.score, a.ref_begin, a.query_begin, a.query_end), (4 * 11 - 6, 5, 2, 13));
+        assert_eq!(a.ops, [(b'M', 12)]);
+        assert_eq!(aligner.align_1_2_5(b"NNNN"), None);
     }
 
     #[test]

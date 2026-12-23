@@ -754,7 +754,9 @@ speed checks on the current code, with `tools/bench_run.sh` timing and sampling 
 | `crates/snv-phase` | in-process phasing through lrpipe-phase |
 | `crates/snv-fullalign` | full-alignment tensors and haplotagging |
 | `crates/snv-mpileup` | `samtools mpileup` columns and Illumina pileup tensors (`hts.rs` holds its `unsafe`) |
-| `crates/snv-realign` | Illumina realignment (de Bruijn graph, SSW) and full-alignment tensors |
+| `crates/snv-realign` | Illumina realignment (de Bruijn graph) and full-alignment tensors |
+| `crates/snv-ssw` | the Striped Smith-Waterman library, as Clair3 and DeepVariant use it |
+| `crates/snv-deepvariant` | DeepVariant's PacBio calling: candidates, phasing, images |
 | `crates/lrpipe-snv` | the `lrpipe-snv` binary |
 
 ## Acknowledgements
