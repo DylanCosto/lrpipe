@@ -32,6 +32,18 @@ these documents are from its development history, which this repository does not
 - `--tag PS` or `--tag HP`, `--only-snvs`, `--mapq`, `--chromosome`,
   `--exclude-chromosome`, `--use-supplementary`, `--supplementary-distance`,
   `--output-read-list`
+- `--accuracy` (lrpipe-phase only): phase PacBio HiFi reads as accurately as possible instead of
+  as WhatsHap does. A read is aligned to the haplotypes of a whole locus, the reference with every
+  called allele of the sample, over a window that holds the repeats the variants lie in, so an
+  indel beside an SNV does not decide the SNV's allele. An allele's quality is how much worse the
+  other allele fits, from base qualities and HiFi's indel errors by repeat length, and a read that
+  fits both says nothing. Sites with two alternative alleles are phased too (`1|2`; not with several `--sample` or `--distrust-genotypes`),
+  a read's supplementary alignments are used with it, and alignments from mapping quality 5 on are.
+  The variants are then phased from every read, not from at most 15 over each, by likelihood. A
+  variant whose reads disagree with their other variants loses its weight (a false heterozygous
+  call, an indel in a repeat), a block ends where the other way to join it is more than a quarter
+  likely, and a variant is left unphased where its other phase is more than a tenth likely. With
+  `--ped`, `--distrust-genotypes` or another `--algorithm`, only the alleles are read differently.
 - `--threads N`: phase up to N/2 chromosomes at a time (fewer if they would
   exceed `--max-memory`), and use N threads for
   allele detection, for solving independent parts of a chromosome (single

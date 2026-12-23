@@ -1,6 +1,7 @@
 //! Port of `variants.py` and `_variants.pyx`: detect which alleles of the
 //! VCF variants each alignment supports.
 
+use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -15,7 +16,8 @@ use crate::bam::{BamReader, FetchError};
 use crate::compat::pystr::py_int;
 use crate::core::genotype::Genotype;
 use crate::core::read::{Read, ReadSet, ReadVariant};
-use crate::vcf::VcfVariant;
+use crate::local::{AlignedBases, CalledSite, Loci, Workspace};
+use crate::vcf::{VariantTable, VcfVariant};
 
 pub enum ReadSetError {
     SampleNotFound,
@@ -295,7 +297,26 @@ impl ReadSetReader {
         genotypes: &[Genotype],
     ) -> Result<ReadSet, ReadSetError> {
         assert_eq!(genotypes.len(), variants.len());
-        self.read_impl(chromosome, variants, sample, numeric_sample_id, reference, &[(0, None)], Some(genotypes))
+        let alleles = AlleleChoice::Genotypes(genotypes);
+        self.read_impl(chromosome, variants, sample, numeric_sample_id, reference, &[(0, None)], alleles)
+    }
+
+    /// `read` with the alleles told apart by local haplotypes (see [`crate::local`]). `sites` are
+    /// all variants called in the sample (see [`called_sites`]), those of `variants` as targets.
+    /// The qualities are phred-scaled; a variant of which a read says nothing is left out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_by_local_haplotypes(
+        &mut self,
+        chromosome: &str,
+        variants: &[VcfVariant],
+        sample: Option<&str>,
+        numeric_sample_id: i32,
+        reference: &[u8],
+        sites: &[CalledSite],
+    ) -> Result<ReadSet, ReadSetError> {
+        let loci = Loci::new(reference, sites);
+        let alleles = AlleleChoice::LocalHaplotypes(&loci);
+        self.read_impl(chromosome, variants, sample, numeric_sample_id, Some(reference), &[(0, None)], alleles)
     }
 
     pub fn read_regions(
@@ -307,7 +328,7 @@ impl ReadSetReader {
         reference: Option<&[u8]>,
         regions: &[(i64, Option<i64>)],
     ) -> Result<ReadSet, ReadSetError> {
-        self.read_impl(chromosome, variants, sample, numeric_sample_id, reference, regions, None)
+        self.read_impl(chromosome, variants, sample, numeric_sample_id, reference, regions, AlleleChoice::All)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -319,7 +340,7 @@ impl ReadSetReader {
         numeric_sample_id: i32,
         reference: Option<&[u8]>,
         regions: &[(i64, Option<i64>)],
-        restricted_genotypes: Option<&[Genotype]>,
+        alleles: AlleleChoice,
     ) -> Result<ReadSet, ReadSetError> {
         let normalized: Vec<VcfVariant>;
         let variant_positions: Vec<i32> = variants.iter().map(|v| v.position).collect();
@@ -343,7 +364,7 @@ impl ReadSetReader {
             normalized: &normalized,
             var_progress: &var_progress,
             reference,
-            restricted_genotypes,
+            alleles,
             realignment: &self.realignment,
             overhang: self.overhang,
             numeric_sample_id,
@@ -424,6 +445,97 @@ impl ReadSetReader {
     }
 }
 
+/// Which alleles of a variant a read is compared with.
+#[derive(Clone, Copy)]
+enum AlleleChoice<'a> {
+    /// Every allele of the variant alone
+    All,
+    /// Those of a genotype per variant
+    Genotypes(&'a [Genotype]),
+    /// Those of the genotypes, together with the neighbouring variants
+    LocalHaplotypes(&'a Loci),
+}
+
+/// The variants called in `sample`, for [`ReadSetReader::read_by_local_haplotypes`]. `targets` are
+/// the variants to phase, a subset of the table's.
+pub fn called_sites(table: &VariantTable, sample: &str, targets: &[VcfVariant]) -> Vec<CalledSite> {
+    let mut next_target = targets.iter().enumerate().peekable();
+    let mut sites = Vec::new();
+    for (variant, genotype) in table.variants.iter().zip(table.genotypes_of(sample)) {
+        while next_target.next_if(|(_, t)| t.position < variant.position).is_some() {}
+        let target = next_target.next_if(|(_, t)| t.position == variant.position).map(|(i, _)| i);
+        let mut alleles: Vec<u32> = genotype.as_vector().into_iter().filter(|&a| a != 0).collect();
+        if genotype.is_none() {
+            alleles = (1..=variant.alternative_alleles.len() as u32).collect();
+        }
+        alleles.sort_unstable();
+        alleles.dedup();
+        if !alleles.is_empty() {
+            sites.push(CalledSite { variant: variant.clone(), alleles, target });
+        }
+    }
+    sites
+}
+
+/// The two alleles of the multi-ALT sites that [`with_two_alleles`] numbered 0 and 1, by position.
+#[derive(Debug, Default)]
+pub struct AlleleNumbers(HashMap<i32, [i32; 2]>);
+
+/// Makes the heterozygous multi-ALT sites of a table of one sample ones that can be phased: their
+/// genotype's alleles become 0 and 1, in ascending order. Other multi-ALT sites are removed.
+/// Without `keep` all of them are.
+pub fn with_two_alleles(table: &mut VariantTable, keep: bool) -> AlleleNumbers {
+    let keep = keep && table.samples.len() == 1;
+    let mut numbers = HashMap::new();
+    let mut removed = HashSet::new();
+    for i in 0..table.len() {
+        if table.variants[i].alternative_alleles.len() < 2 {
+            continue;
+        }
+        let genotype = table.genotypes.first().map(|g| g[i].as_vector());
+        match genotype.as_deref() {
+            // descending
+            Some(&[second, first]) if keep && first != second => {
+                numbers.insert(table.variants[i].position, [first as i32, second as i32]);
+                table.genotypes[0][i] = Genotype::new(&[0, 1]).expect("a diploid genotype");
+            }
+            _ => {
+                removed.insert(i);
+            }
+        }
+    }
+    table.remove_rows_by_index(&removed);
+    AlleleNumbers(numbers)
+}
+
+impl AlleleNumbers {
+    /// Gives the phased alleles of `superreads`, one sample's two haplotypes, their numbers in the
+    /// VCF back. Variants whose haplotypes are not known are removed.
+    pub fn restore(&self, superreads: &ReadSet) -> Result<ReadSet> {
+        let mut haplotypes = [superreads.get(0).clone(), superreads.get(1).clone()];
+        let known: Vec<bool> = haplotypes[0]
+            .variants
+            .iter()
+            .zip(&haplotypes[1].variants)
+            .map(|(a, b)| matches!((a.allele, b.allele), (0 | 1, 0 | 1)))
+            .collect();
+        let mut restored = ReadSet::new();
+        for haplotype in &mut haplotypes {
+            let mut known = known.iter();
+            haplotype.variants.retain(|_| *known.next().expect("one entry per variant"));
+            for v in &mut haplotype.variants {
+                if let Some(numbers) = self.0.get(&v.position) {
+                    v.allele = numbers[v.allele as usize];
+                }
+            }
+        }
+        for haplotype in haplotypes {
+            restored.add(haplotype)?;
+        }
+        Ok(restored)
+    }
+}
+
 /// Everything needed to turn one usable alignment into a `Read`.
 struct AlleleDetector<'a> {
     chromosome: &'a str,
@@ -431,7 +543,7 @@ struct AlleleDetector<'a> {
     normalized: &'a [VcfVariant],
     var_progress: &'a [VariantProgress],
     reference: Option<&'a [u8]>,
-    restricted_genotypes: Option<&'a [Genotype]>,
+    alleles: AlleleChoice<'a>,
     realignment: &'a Realignment,
     overhang: i64,
     numeric_sample_id: i32,
@@ -473,22 +585,37 @@ impl AlleleDetector<'_> {
         let aln = Aln { rec, cigar, seq: rec.seq() };
         let detected: Vec<(usize, usize, i32)> = match self.reference {
             None => detect_alleles_no_reference(self.normalized, self.var_progress, first, &aln)?,
-            Some(refseq) => detect_alleles_by_alignment(
-                self.variants,
-                self.restricted_genotypes,
-                first,
-                &aln,
-                refseq,
-                self.overhang,
-                self.realignment,
-            )?,
+            Some(refseq) => {
+                let genotypes = match self.alleles {
+                    AlleleChoice::LocalHaplotypes(loci) => {
+                        return Ok(self.finish(read, rec, loci_alleles(loci, &aln)?));
+                    }
+                    AlleleChoice::Genotypes(genotypes) => Some(genotypes),
+                    AlleleChoice::All => None,
+                };
+                detect_alleles_by_alignment(
+                    self.variants,
+                    genotypes,
+                    first,
+                    &aln,
+                    refseq,
+                    self.overhang,
+                    self.realignment,
+                )?
+            }
         };
+        Ok(self.finish(read, rec, detected))
+    }
+
+    /// `read` with the alleles `detected`, if there are any.
+    fn finish(&self, mut read: Read, rec: &Record, detected: Vec<(usize, usize, i32)>) -> Option<AlignedRead> {
         for (j, allele, quality) in detected {
             read.add_variant(self.variants[j].position, allele as i32, quality);
         }
         if read.is_empty() {
-            return Ok(None);
+            return None;
         }
+        let (reference_start, reference_end) = (rec.pos(), rec.cigar().end_pos());
         let read = AlignedRead {
             read,
             is_supplementary: rec.is_supplementary(),
@@ -499,8 +626,28 @@ impl AlleleDetector<'_> {
         if let Some(p) = self.progress {
             p.add(&read);
         }
-        Ok(Some(read))
+        Some(read)
     }
+}
+
+/// The alleles of the variants to phase that `aln` shows by local haplotypes.
+fn loci_alleles(loci: &Loci, aln: &Aln) -> Result<Vec<(usize, usize, i32)>> {
+    if aln.seq.is_empty() {
+        bail!("Read {} has no sequence", qname(aln.rec));
+    }
+    let bases = AlignedBases {
+        start: aln.rec.pos(),
+        cigar: &aln.cigar,
+        seq: &aln.seq,
+        qual: aln.rec.qual(),
+        mapq: aln.rec.mapq(),
+    };
+    Ok(WORKSPACE.with_borrow_mut(|workspace| loci.alleles(&bases, workspace)))
+}
+
+thread_local! {
+    /// The memory for aligning reads to local haplotypes, kept from read to read
+    static WORKSPACE: RefCell<Workspace> = RefCell::default();
 }
 
 /// Alignments per batch handed to the thread pool

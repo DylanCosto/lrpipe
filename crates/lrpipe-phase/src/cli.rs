@@ -18,6 +18,12 @@ use crate::unphase::run_unphase;
 use crate::variants::Realignment;
 use crate::vcf::PhaseTag;
 
+/// `phase --accuracy`: alignments of mapping quality 5 to 19 are used too, with small weights (see
+/// [`crate::local`]). On chr20-22 of a HiFi genome 0.5% more variants are phased with them, and the
+/// errors differ by chance (50 for 45). Below 5 the place of an alignment is a guess: 11% of the
+/// bases at known SNVs are of the other haplotype.
+const ACCURACY_MAPPING_QUALITY: i32 = 5;
+
 #[derive(Parser)]
 #[command(
     name = "lrpipe-phase",
@@ -470,9 +476,9 @@ struct PhaseArgs {
     /// Coverage reduction parameter in the internal core phasing algorithm
     #[arg(long = "internal-downsampling", value_name = "COVERAGE", default_value_t = 15)]
     max_coverage: usize,
-    /// Minimum mapping quality
-    #[arg(long = "mapping-quality", visible_alias = "mapq", value_name = "QUAL", default_value_t = 20)]
-    mapping_quality: i32,
+    /// Minimum mapping quality (default: 20, or 5 with --accuracy)
+    #[arg(long = "mapping-quality", visible_alias = "mapq", value_name = "QUAL")]
+    mapping_quality: Option<i32>,
     /// Phase only SNVs
     #[arg(long)]
     only_snvs: bool,
@@ -531,6 +537,11 @@ struct PhaseArgs {
     /// --max-memory (output is identical for any value)
     #[arg(short = 't', long, default_value_t = 1)]
     threads: usize,
+    /// Phase as accurately as possible instead of as WhatsHap does: reads are compared with the haplotypes of
+    /// neighbouring variants together, multi-ALT sites are phased too, and a read's supplementary alignments
+    /// are used with it. Meant for PacBio HiFi; needs --reference
+    #[arg(long)]
+    accuracy: bool,
     /// Memory in MB the phasing algorithm may use to keep backtrace tables instead of recomputing them
     /// (output is identical for any value)
     #[arg(long = "dp-memory", value_name = "MB", default_value_t = 1024)]
@@ -774,6 +785,9 @@ pub fn main(args: Vec<OsString>) -> Result<()> {
             if a.reference.is_some() && a.no_reference {
                 bail!("Options --reference and --no-reference cannot be used together");
             }
+            if a.accuracy && a.reference.is_none() {
+                bail!("Option --accuracy needs a reference (--reference).");
+            }
             if a.phase_input_files.is_empty() && a.ped.is_none() {
                 bail!("Not providing any PHASEINPUT files only allowed in --ped mode.");
             }
@@ -836,7 +850,7 @@ pub fn main(args: Vec<OsString>) -> Result<()> {
                 excluded_chromosomes: a.excluded_chromosomes,
                 ignore_read_groups: a.ignore_read_groups,
                 only_snvs: a.only_snvs,
-                mapping_quality: a.mapping_quality,
+                mapping_quality: a.mapping_quality.unwrap_or(if a.accuracy { ACCURACY_MAPPING_QUALITY } else { 20 }),
                 max_coverage: a.max_coverage,
                 tag,
                 read_list_filename: a.read_list_filename,
@@ -858,6 +872,7 @@ pub fn main(args: Vec<OsString>) -> Result<()> {
                 include_homozygous: a.include_homozygous,
                 default_gq: a.default_gq,
                 gl_regularizer: a.gl_regularizer,
+                accuracy: a.accuracy,
                 gtchange_list_filename: a.gtchange_list_filename,
             })
         }
