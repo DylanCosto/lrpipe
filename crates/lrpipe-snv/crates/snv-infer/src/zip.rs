@@ -7,6 +7,13 @@ use std::io::Read;
 
 use flate2::read::DeflateDecoder;
 
+// What an archive's records begin with.
+const EOCD: &[u8] = b"PK\x05\x06";
+const ZIP64_LOCATOR: &[u8] = b"PK\x06\x07";
+const ZIP64_EOCD: &[u8] = b"PK\x06\x06";
+const CENTRAL: &[u8] = b"PK\x01\x02";
+const LOCAL: &[u8] = b"PK\x03\x04";
+
 /// A zip archive, with the directory of its members.
 #[derive(Debug)]
 pub(crate) struct Zip<'a> {
@@ -44,12 +51,6 @@ pub(crate) fn to_usize(v: u64) -> Result<usize, String> {
 }
 
 impl<'a> Zip<'a> {
-    const EOCD: &[u8] = b"PK\x05\x06";
-    const ZIP64_LOCATOR: &[u8] = b"PK\x06\x07";
-    const ZIP64_EOCD: &[u8] = b"PK\x06\x06";
-    const CENTRAL: &[u8] = b"PK\x01\x02";
-    const LOCAL: &[u8] = b"PK\x03\x04";
-
     pub(crate) fn parse(data: &'a [u8]) -> Result<Self, String> {
         // The end-of-central-directory record is the last 22 bytes plus an optional comment. A
         // file shorter than that (an empty or cut-off download) is no zip, not a panic.
@@ -60,15 +61,14 @@ impl<'a> Zip<'a> {
             .rev()
             .take(22 + usize::from(u16::MAX))
             .find(|&i| {
-                data.get(i..i + 4) == Some(Self::EOCD)
-                    && i + 22 + le_u16(data, i + 20).unwrap_or(usize::MAX) == data.len()
+                data.get(i..i + 4) == Some(EOCD) && i + 22 + le_u16(data, i + 20).unwrap_or(usize::MAX) == data.len()
             })
             .ok_or("not a zip archive (is the model file complete?)")?;
         let mut count = le_u16(data, eocd + 10)? as u64;
         let mut cd_offset = le_u32(data, eocd + 16)?;
-        if let Some(loc) = eocd.checked_sub(20).filter(|&l| data.get(l..l + 4) == Some(Self::ZIP64_LOCATOR)) {
+        if let Some(loc) = eocd.checked_sub(20).filter(|&l| data.get(l..l + 4) == Some(ZIP64_LOCATOR)) {
             let rec = to_usize(le_u64(data, loc + 8)?)?;
-            if data.get(rec..rec + 4) != Some(Self::ZIP64_EOCD) {
+            if data.get(rec..rec + 4) != Some(ZIP64_EOCD) {
                 return Err("bad zip64 end record".into());
             }
             count = le_u64(data, rec + 32)?;
@@ -78,7 +78,7 @@ impl<'a> Zip<'a> {
         let mut members = HashMap::new();
         let mut p = to_usize(cd_offset)?;
         for _ in 0..count {
-            if data.get(p..p + 4) != Some(Self::CENTRAL) {
+            if data.get(p..p + 4) != Some(CENTRAL) {
                 return Err(format!("bad central directory entry at byte {p}"));
             }
             let method = le_u16(data, p + 10)?;
@@ -125,7 +125,7 @@ impl<'a> Zip<'a> {
     /// The bytes of the member `name`.
     pub(crate) fn get(&self, name: &str) -> Result<Cow<'a, [u8]>, String> {
         let &Member { header, stored, size, is_deflated } = self.members.get(name).ok_or("missing from the archive")?;
-        if self.data.get(header..header + 4) != Some(Self::LOCAL) {
+        if self.data.get(header..header + 4) != Some(LOCAL) {
             return Err("bad local file header".into());
         }
         let start = header + 30 + le_u16(self.data, header + 26)? + le_u16(self.data, header + 28)?;
