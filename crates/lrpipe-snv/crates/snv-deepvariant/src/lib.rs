@@ -3,6 +3,7 @@
 pub mod alleles;
 pub mod gvcf;
 pub mod math;
+pub mod phasing;
 pub mod reads;
 pub mod regions;
 pub mod rng;

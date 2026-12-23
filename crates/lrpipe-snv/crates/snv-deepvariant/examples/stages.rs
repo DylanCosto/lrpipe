@@ -12,6 +12,7 @@ use std::path::Path;
 use lrpipe_reads::{IndexedReads, Reference};
 use snv_deepvariant::alleles::{AlleleCounts, Candidate, Supports};
 use snv_deepvariant::gvcf;
+use snv_deepvariant::phasing;
 use snv_deepvariant::reads::{PartitionReads, Reads};
 use snv_deepvariant::regions::{CalledContig, Interval};
 
@@ -87,6 +88,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let open = |stage: &str| File::create(format!("{prefix}.{stage}.tsv")).map(BufWriter::new);
     let (mut reads_out, mut counts_out, mut gvcf_out) = (open("reads")?, open("counts")?, open("gvcf")?);
     let (mut candidates_out, mut support_out) = (open("candidates")?, open("support")?);
+    let mut phases_out = open("phases")?;
     let called = CalledContig { name: contig.clone(), len: bases.len() as u32, intervals: vec![interval] };
     let mut counts = AlleleCounts::default();
     for (partition, n) in called.partitions().zip(1..) {
@@ -109,11 +111,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         for (position, (shown, depth)) in (padded.start..).zip(counts.depths()) {
             writeln!(counts_out, "{n}\t{position}\t{}\t{shown}\t{depth}\t0", char::from(bases[position as usize]))?;
         }
-        for c in candidates.iter().filter(|c| (partition.start..partition.end).contains(&c.start)) {
+        let phasing = phasing::phase(&candidates, &reads);
+        for (i, phase) in phasing.iter().flat_map(|p| p.reads.iter().enumerate()) {
+            writeln!(phases_out, "{n}\t{}\t{phase}", key(&reads, i))?;
+        }
+        for (i, c) in candidates.iter().enumerate() {
+            if !(partition.start..partition.end).contains(&c.start) {
+                continue;
+            }
+            let phases = phasing.as_ref().map(|p| &p.candidates[i]);
             let near = (c.start - u32::from(c.context_before)..).zip(&c.context).map(|(p, vaf)| format!("{p}:{vaf}"));
             writeln!(
                 candidates_out,
-                "{n}\t{contig}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{n}\t{contig}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 c.start,
                 c.end(),
                 text(&c.reference),
@@ -121,6 +131,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 c.depth,
                 join(&c.allele_depths, ","),
                 join(c.allele_depths[1..].iter().map(|&n| repr(f64::from(n) / f64::from(c.depth))), ","),
+                phases.map_or_else(|| ".".to_owned(), |p| join(&p.phases, ",")),
+                phases.map_or_else(|| ".".to_owned(), |_| format!("0-{n}")),
+                phases.map_or_else(|| ".".to_owned(), |p| u8::from(p.starts_block).to_string()),
                 join(near, ",")
             )?;
             support(&mut support_out, n, &reads, c)?;
