@@ -19,7 +19,9 @@ use crate::variants::Realignment;
 use crate::vcf::PhaseTag;
 
 /// `phase --accuracy`: alignments of mapping quality 5 to 19 are used too, with small weights (see
-/// [`crate::local`]). On chr20-22 of a HiFi genome they add 0.4% phased variants and no errors.
+/// [`crate::local`]). On chr20-22 of a HiFi genome 0.5% more variants are phased with them, and the
+/// errors differ by chance (50 for 45). Below 5 the place of an alignment is a guess: 11% of the
+/// bases at known SNVs are of the other haplotype.
 const ACCURACY_MAPPING_QUALITY: i32 = 5;
 
 #[derive(Parser)]

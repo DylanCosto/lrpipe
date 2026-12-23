@@ -1,11 +1,13 @@
-//! `phase --accuracy` phases a site with two alternative alleles, which joins the variants on
-//! both sides of it; without the option the site is passed over, as WhatsHap does.
+//! `phase --accuracy` phases sites with two alternative alleles, joins the parts of split reads and
+//! uses poorly mapped ones; without the option all of these are passed over, as WhatsHap does.
 
 use std::fs;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use lrpipe_phase::variants::called_sites;
+use lrpipe_phase::vcf::VcfReader;
 use pasta::bam;
 use pasta::core::Position;
 use pasta::sam::{
@@ -60,7 +62,29 @@ fn haplotype(number: usize) -> Vec<u8> {
     bases
 }
 
-fn write_inputs(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+/// Alignments of `len` bases from `start` on, four of each haplotype and named after `name`.
+struct Alignments {
+    name: &'static str,
+    start: usize,
+    len: usize,
+    flags: Flags,
+    mapq: u8,
+}
+
+/// Four reads of each haplotype with the left and the middle site, and four with the middle and the
+/// right one: no read has both outer sites.
+fn overlapping(mapq: u8) -> [Alignments; 2] {
+    [("left", 300), ("right", 800)].map(|(name, start)| Alignments {
+        name,
+        start,
+        len: 900,
+        flags: Flags::empty(),
+        mapq,
+    })
+}
+
+/// `alignments` in ascending order of start.
+fn write_inputs(dir: &Path, alignments: &[Alignments]) -> Result<(), Box<dyn std::error::Error>> {
     let reference = reference();
     fs::write(dir.join("ref.fa"), [b">chr1\n", &reference[..], b"\n"].concat())?;
     fs::write(dir.join("ref.fa.fai"), format!("chr1\t{LEN}\t6\t{LEN}\t{}\n", LEN + 1))?;
@@ -84,18 +108,17 @@ fn write_inputs(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let path = dir.join("reads.bam");
     let mut writer = bam::io::writer::Builder.build_from_path(&path)?;
     writer.write_header(&header)?;
-    // No read has both outer sites
-    for start in [300, 800] {
+    for a in alignments {
         for i in 0..8 {
             let record = RecordBuf::builder()
-                .set_name(format!("r{start}-{i}"))
-                .set_flags(Flags::empty())
+                .set_name(format!("{}-{i}", a.name))
+                .set_flags(a.flags)
                 .set_reference_sequence_id(0)
-                .set_alignment_start(Position::new(start + 1).expect("non-zero"))
-                .set_mapping_quality(MappingQuality::new(60).expect("not 255"))
-                .set_cigar([Op::new(Kind::Match, 900)].into_iter().collect::<Cigar>())
-                .set_sequence(Sequence::from(haplotype(i % 2)[start..start + 900].to_vec()))
-                .set_quality_scores(QualityScores::from(vec![35; 900]))
+                .set_alignment_start(Position::new(a.start + 1).expect("non-zero"))
+                .set_mapping_quality(MappingQuality::new(a.mapq).expect("not 255"))
+                .set_cigar([Op::new(Kind::Match, a.len)].into_iter().collect::<Cigar>())
+                .set_sequence(Sequence::from(haplotype(i % 2)[a.start..a.start + a.len].to_vec()))
+                .set_quality_scores(QualityScores::from(vec![35; a.len]))
                 .build();
             writer.write_alignment_record(&header, &record)?;
         }
@@ -125,14 +148,23 @@ fn genotypes(dir: &Path, options: &[&str]) -> Vec<String> {
     text.lines().filter(|l| !l.starts_with('#')).map(|l| l.rsplit('\t').next().expect("a column").to_owned()).collect()
 }
 
+/// A new directory with the reference, the calls and `alignments`.
+fn inputs(name: &str, alignments: &[Alignments]) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("accuracy-{name}"));
+    fs::create_dir_all(&dir)?;
+    write_inputs(&dir, alignments)?;
+    Ok(dir)
+}
+
+fn phased(genotypes: &[String]) -> Vec<bool> {
+    genotypes.iter().map(|g| g.contains('|')).collect()
+}
+
 #[test]
 fn a_site_with_two_alternatives_joins_its_neighbours() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("accuracy");
-    fs::create_dir_all(&dir)?;
-    write_inputs(&dir)?;
-
+    let dir = inputs("two-alternatives", &overlapping(60))?;
     let default = genotypes(&dir, &["--reference", "ref.fa"]);
-    assert!(default.iter().all(|g| !g.contains('|')), "each outer site is alone: {default:?}");
+    assert_eq!(phased(&default), [false; 3], "each outer site is alone: {default:?}");
 
     let accurate = genotypes(&dir, &["--reference", "ref.fa", "--accuracy"]);
     let expected = [["1|0:501", "1|2:501", "1|0:501"], ["0|1:501", "2|1:501", "0|1:501"]];
@@ -140,5 +172,40 @@ fn a_site_with_two_alternatives_joins_its_neighbours() -> Result<(), Box<dyn std
 
     let output = phase(&dir, &["--no-reference", "--accuracy"]);
     assert!(!output.status.success(), "the reads are compared with the reference, so it is needed");
+    Ok(())
+}
+
+#[test]
+fn poorly_mapped_reads_are_used_unless_told_otherwise() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = inputs("poorly-mapped", &overlapping(10))?;
+    let accurate = genotypes(&dir, &["--reference", "ref.fa", "--accuracy"]);
+    assert_eq!(phased(&accurate), [true; 3], "{accurate:?}");
+    let strict = genotypes(&dir, &["--reference", "ref.fa", "--accuracy", "--mapping-quality", "20"]);
+    assert_eq!(phased(&strict), [false; 3], "{strict:?}");
+    Ok(())
+}
+
+#[test]
+fn the_parts_of_a_split_read_are_one_read() -> Result<(), Box<dyn std::error::Error>> {
+    let part = |start, flags| Alignments { name: "split", start, len: 300, flags, mapq: 60 };
+    let dir = inputs("split", &[part(350, Flags::empty()), part(1350, Flags::SUPPLEMENTARY)])?;
+    let default = genotypes(&dir, &["--reference", "ref.fa"]);
+    assert_eq!(phased(&default), [false; 3], "{default:?}");
+    let accurate = genotypes(&dir, &["--reference", "ref.fa", "--accuracy"]);
+    assert_eq!(phased(&accurate), [true, false, true], "{accurate:?}");
+    Ok(())
+}
+
+#[test]
+fn alleles_without_a_genotype_are_possible_neighbours() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = inputs("no-genotype", &overlapping(60))?;
+    let calls = fs::read_to_string(dir.join("calls.vcf"))?.replace("1/2", "./.").replace("0/1", "0/0");
+    let path = dir.join("missing.vcf");
+    fs::write(&path, calls)?;
+    let mut reader = VcfReader::open_with(path.to_str().ok_or("path")?, false, true, None)?.with_mav(true);
+    let table = reader.next_table()?.ok_or("a table")?;
+    let sites = called_sites(&table, "S", &[]);
+    let found: Vec<_> = sites.iter().map(|s| (s.variant.position, s.alleles.clone(), s.target)).collect();
+    assert_eq!(found, [(1000, vec![1, 2], None)], "0/0 calls are not, and none is to be phased");
     Ok(())
 }

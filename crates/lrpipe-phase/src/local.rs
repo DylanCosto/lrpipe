@@ -12,10 +12,13 @@
 
 use crate::vcf::VcfVariant;
 
-/// Bases between a locus's outermost repeat or variant and the edge of its window.
-const FLANK: i64 = 12;
+/// Bases between a locus's outermost repeat or variant and the edge of its window, where a read is
+/// taken to be aligned rightly. On chr20-22 windows with 12 made the same phasing errors in half as
+/// much time again, those with 24 no fewer.
+const FLANK: i64 = 6;
 
-/// The longest stretch searched for the end of a repeat, per side.
+/// The longest stretch searched for the end of a repeat, per side. It bounds the time in satellites
+/// and is not tuned: 100 and 1000 gave the same phasing on chr20-22.
 const MAX_REPEAT: i64 = 400;
 
 /// Cost of a deleted base in a run of that many equal bases (index 0 is unused): the phred-scaled
@@ -416,6 +419,7 @@ impl Locus {
         let (first, last) = (self.start.max(from), self.end.min(to));
         let Some((begin, gapless)) = offset_at(blocks, first) else { return };
         let most = if read.mapq < 20 { MAX_QUALITY_POORLY_MAPPED } else { MAX_QUALITY };
+        // Reads without base qualities: 30, 99.9% right, a usual base of a HiFi read or worse
         let quality = |i: usize| read.qual.get(i).map_or(30, |&q| if q == u8::MAX { 30 } else { i32::from(q) });
         if let Some((reference, alternative)) = self.plain
             && gapless >= last - first
@@ -498,14 +502,17 @@ fn aligned_allele(
 }
 
 /// Larger alignments (reference bases times read bases) are not made; the read then has no opinion.
+/// A bound on memory and time (2,000 bases by 2,000), not tuned.
 const MAX_CELLS: usize = 4_000_000;
 
-/// The cost of a base that differs from the haplotype's: a third of the errors go to each base.
+/// The cost of a base that differs from the haplotype's: a third of the errors go to each other
+/// base, which adds 10 log10 3 = 4.8 to the base quality.
 fn mismatch(quality: i32) -> i32 {
     (quality + 5).min(MAX_QUALITY)
 }
 
-/// How far a path may be, in bases, from every path without gap errors.
+/// How far a path may be, in bases, from every path without gap errors. HiFi reads rarely miss more
+/// than two bases of a repeat (as above); 4 and 16 made the same phasing errors on chr20-22 but one.
 const SLACK: i32 = 8;
 
 /// A read's stretch and the part of a locus it is aligned to, from one end to the other.
