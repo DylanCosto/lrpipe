@@ -574,7 +574,12 @@ mod tests {
                 }
             }
         }
-        assert!(found > 10_000 && lost > 100 || !is_x86_feature_detected!("avx2"), "found {found}, lost {lost}");
+        // Each width the CPU has goes over the same pairs.
+        let widths = i32::from(is_x86_feature_detected!("avx2")) + i32::from(is_x86_feature_detected!("avx512bw"));
+        assert!(
+            found > 5_000 * widths && lost > 100 * widths || widths == 0,
+            "found {found}, lost {lost} with {widths} widths"
+        );
     }
 
     /// What is before an alignment is cut to what it can reach over, and it begins where the

@@ -7,6 +7,7 @@ use std::num::NonZero;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use lrpipe_reads::bam_index::{Rules, WriteIndexer};
 use pasta::bgzf::{self, VirtualPosition};
 use pasta::core::Position;
 use pasta::csi::BinningIndex;
@@ -342,6 +343,7 @@ impl Write for BgzfWriter {
 pub struct BamWriter {
     inner: BgzfWriter,
     buf: Vec<u8>,
+    indexer: Option<WriteIndexer>,
 }
 
 impl BamWriter {
@@ -355,6 +357,19 @@ impl BamWriter {
         Self::create_with_text(out, header.text.as_bytes(), &header.refs, level, threads)
     }
 
+    /// Like `create`, also building the file's index while writing it, for `finish_indexed`.
+    pub fn create_indexed(
+        out: Box<dyn Write + Send>,
+        header: &Header,
+        level: Option<u32>,
+        threads: usize,
+        rules: Rules,
+    ) -> Result<BamWriter> {
+        let header = encode_header(header.text.as_bytes(), &header.refs);
+        let (indexer, out) = WriteIndexer::new(out, &header, rules);
+        Self::create_with_header(Box::new(out), &header, level, threads, Some(indexer))
+    }
+
     /// Like `create`, with the header text given as bytes (written as is).
     pub fn create_with_text(
         out: Box<dyn Write + Send>,
@@ -362,6 +377,16 @@ impl BamWriter {
         refs: &[(String, u32)],
         level: Option<u32>,
         threads: usize,
+    ) -> Result<BamWriter> {
+        Self::create_with_header(out, &encode_header(text, refs), level, threads, None)
+    }
+
+    fn create_with_header(
+        out: Box<dyn Write + Send>,
+        header: &[u8],
+        level: Option<u32>,
+        threads: usize,
+        indexer: Option<WriteIndexer>,
     ) -> Result<BamWriter> {
         let level = bgzf::io::writer::CompressionLevel::new(level.unwrap_or(6) as u8)
             .ok_or_else(|| anyhow::anyhow!("invalid compression level"))?;
@@ -376,19 +401,8 @@ impl BamWriter {
                 bgzf::io::writer::Builder::default().set_compression_level(level).build_from_writer(out),
             ),
         };
-        let mut w = BamWriter { inner, buf: Vec::new() };
-        let mut h = Vec::new();
-        h.extend_from_slice(b"BAM\x01");
-        h.extend_from_slice(&(text.len() as i32).to_le_bytes());
-        h.extend_from_slice(text);
-        h.extend_from_slice(&(refs.len() as i32).to_le_bytes());
-        for (name, len) in refs {
-            h.extend_from_slice(&(name.len() as i32 + 1).to_le_bytes());
-            h.extend_from_slice(name.as_bytes());
-            h.push(0);
-            h.extend_from_slice(&len.to_le_bytes());
-        }
-        w.inner.write_all(&h)?;
+        let mut w = BamWriter { inner, buf: Vec::new(), indexer };
+        w.inner.write_all(header)?;
         Ok(w)
     }
 
@@ -396,16 +410,41 @@ impl BamWriter {
         self.buf.clear();
         rec.write_bam(&mut self.buf)?;
         self.inner.write_all(&self.buf)?;
+        if let Some(indexer) = &mut self.indexer {
+            indexer.add(&self.buf);
+        }
         Ok(())
     }
 
     /// Writes the remaining data and the end-of-file block.
     pub fn finish(self) -> Result<()> {
+        self.finish_indexed().map(|_| ())
+    }
+
+    /// As `finish`; gives the indexer of a writer made with `create_indexed`, whose
+    /// `WriteIndexer::finish` then has the index, or why the file (whole all the same) has none.
+    pub fn finish_indexed(self) -> Result<Option<WriteIndexer>> {
         let mut out = match self.inner {
             BgzfWriter::Single(w) => w.finish()?,
             BgzfWriter::Multi(mut w) => w.finish()?,
         };
         out.flush()?;
-        Ok(())
+        Ok(self.indexer)
     }
+}
+
+/// A BAM header's bytes (`bam_hdr_write`).
+fn encode_header(text: &[u8], refs: &[(String, u32)]) -> Vec<u8> {
+    let mut h = Vec::new();
+    h.extend_from_slice(b"BAM\x01");
+    h.extend_from_slice(&(text.len() as i32).to_le_bytes());
+    h.extend_from_slice(text);
+    h.extend_from_slice(&(refs.len() as i32).to_le_bytes());
+    for (name, len) in refs {
+        h.extend_from_slice(&(name.len() as i32 + 1).to_le_bytes());
+        h.extend_from_slice(name.as_bytes());
+        h.push(0);
+        h.extend_from_slice(&len.to_le_bytes());
+    }
+    h
 }

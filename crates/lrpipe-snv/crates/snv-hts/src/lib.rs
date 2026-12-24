@@ -12,6 +12,7 @@ use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use lrpipe_reads::bam_index;
 use pasta::bam;
 use pasta::bgzf;
 use pasta::core::region::Interval;
@@ -1038,40 +1039,15 @@ impl Fasta {
     }
 }
 
-/// `samtools index -b`: writes `path.bai` for the coordinate-sorted BAM at `path`. As with
-/// samtools, the header need not say it is sorted; out-of-order records fail.
+/// `samtools index -b`: writes `path.bai` for the coordinate-sorted BAM at `path`, on at most
+/// `threads` threads. As with samtools, the header need not say it is sorted; out-of-order records
+/// fail.
 ///
 /// # Errors
 ///
 /// If the BAM cannot be read, is not sorted, or the index cannot be written.
-pub fn index_bam(path: &Path) -> io::Result<()> {
-    use pasta::csi::binning_index::index::reference_sequence::bin::Chunk;
-    use pasta::sam::alignment::Record as _;
-    let mut reader = bam::io::Reader::new(File::open(path)?);
-    let header = reader.read_header()?;
-    let mut indexer =
-        bam::index::Indexer::builder().build().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut record = bam::Record::default();
-    let mut start = reader.get_ref().virtual_position();
-    while reader.read_record(&mut record)? != 0 {
-        let end = reader.get_ref().virtual_position();
-        let context = match (
-            record.reference_sequence_id().transpose()?,
-            record.alignment_start().transpose()?,
-            record.alignment_end().transpose()?,
-        ) {
-            (Some(id), Some(first), Some(last)) => Some((id, first, last, !record.flags().is_unmapped())),
-            _ => None,
-        };
-        indexer
-            .add_record(context, Chunk::new(start, end))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        start = end;
-    }
-    match indexer.build(header.reference_sequences().len()) {
-        bam::Index::Bai(index) => bam::bai::fs::write(path.with_added_extension("bai"), &index),
-        bam::Index::Csi(_) => Err(io::Error::other("contigs too long for a BAI")),
-    }
+pub fn index_bam(path: &Path, threads: usize) -> io::Result<()> {
+    bam_index::write_beside(path, &bam_index::index(path, bam_index::Rules::Bai, threads)?)
 }
 
 /// `samtools faidx`: writes `path.fai` for the FASTA at `path`.
@@ -1188,7 +1164,7 @@ mod tests {
         }
         writer.try_finish().expect("finish BAM");
         drop(writer);
-        index_bam(&path).expect("index");
+        index_bam(&path, 1).expect("index");
 
         for (enabled, expected) in [(false, file_order), (true, canonical)] {
             let mut source = Alignments::open(&path, "").expect("open BAM").with_canonical_read_order(enabled);
@@ -1223,7 +1199,7 @@ mod tests {
             }
             writer.try_finish().expect("finish BAM");
             drop(writer);
-            index_bam(&path).expect("index");
+            index_bam(&path, 1).expect("index");
             let mut source = Alignments::open(&path, "").expect("open BAM").with_canonical_read_order(true);
             let mut records = source.query("chr20:10-10").expect("region");
             let mut out = Vec::new();

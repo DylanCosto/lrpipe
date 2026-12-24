@@ -2380,6 +2380,7 @@ dependencies = [
 name = "snv-hts"
 version = "0.3.1"
 dependencies = [
+ "lrpipe-reads",
  "pasta",
  "thiserror 2.0.21",
 ]
@@ -2430,7 +2431,7 @@ name = "snv-phase"
 version = "0.3.1"
 dependencies = [
  "lrpipe-phase",
- "snv-hts",
+ "lrpipe-reads",
  "thiserror 2.0.21",
 ]
 

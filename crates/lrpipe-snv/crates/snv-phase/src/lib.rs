@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use lrpipe_phase::haplotag::{HaplotagOptions, SupplementaryStrategy, run_haplotag};
 use lrpipe_phase::phase::{Algorithm, PhaseOptions, run_phase};
 use lrpipe_phase::vcf::PhaseTag;
+use lrpipe_reads::bam_index::Rules;
 
 /// Errors from phasing.
 #[derive(Debug, thiserror::Error)]
@@ -229,7 +230,6 @@ fn haplotag(
          {regions} {variant_file} {alignment_file}",
         env!("CARGO_PKG_VERSION"),
     );
-    let failed = |source: Box<dyn std::error::Error + Send + Sync>| Error::Haplotag { path: output.to_owned(), source };
     run_haplotag(HaplotagOptions {
         variant_file,
         alignment_file,
@@ -250,12 +250,11 @@ fn haplotag(
         skip_missing_contigs: false,
         untag_missing_contigs: false,
         list_only: false,
-        write_index: false,
+        write_index: Some(Rules::Bai),
         output_threads: None,
         compression_level: None,
         threads: threads.max(1),
         command_line,
     })
-    .map_err(|e| failed(e.into()))?;
-    snv_hts::index_bam(output).map_err(|e| failed(e.into()))
+    .map_err(|e| Error::Haplotag { path: output.to_owned(), source: e.into() })
 }
