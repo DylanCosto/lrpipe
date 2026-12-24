@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 
-use lrpipe_reads::{IndexedReads, Reference};
+use lrpipe_reads::{IndexedReads, Reference, bgzf_out};
 use pasta::bam;
 use pasta::bgzf::{self, VirtualPosition};
 use pasta::core::Position;
@@ -503,7 +503,7 @@ fn compressors<'scope>(
 
 /// Compresses a piece into BGZF blocks, noting where each record starts and ends in them.
 fn compress(piece: Piece) -> io::Result<Compressed> {
-    let mut w = bgzf::io::Writer::new(Vec::with_capacity(piece.bytes.len() / 2));
+    let mut w = bgzf_out::writer(Vec::with_capacity(piece.bytes.len() / 2));
     let mut chunks = Vec::with_capacity(piece.records.len());
     let mut start = 0;
     for (end, context) in piece.records {
@@ -530,7 +530,7 @@ fn write_pieces(
         .set_max_position_hint(Position::new(longest.max(1)).expect("not 0"))
         .build()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let mut head = bam::io::Writer::from(bgzf::io::Writer::new(Vec::new()));
+    let mut head = bam::io::Writer::from(bgzf_out::writer(Vec::new()));
     head.write_header(header)?;
     let mut head = head.into_inner();
     head.flush()?;

@@ -28,7 +28,8 @@ md-5 = "0.11.0"
 # pasta (DylanCosto/pasta): SAM/BAM/CRAM/BGZF/index/FASTA/VCF, begun from noodles. Pinned:
 # bump the rev deliberately and rerun every parity suite. BGZF goes through zflate, in Rust, which
 # replaced pasta's optional libdeflate (a C library) in pasta 0.9.0.
-pasta = { git = "https://github.com/DylanCosto/pasta", rev = "3050cd1a47cad015fe1aa77c761f12459da04f73" }
+# The package is pasta-hts since 0.10.0; the crate is still `pasta`. This rev is v0.12.0.
+pasta = { package = "pasta-hts", git = "https://github.com/DylanCosto/pasta", rev = "a42de803e902f689a0f53a915cfe7591c99055cb" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 sha2 = "0.10.9"

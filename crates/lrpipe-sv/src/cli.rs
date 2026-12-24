@@ -466,7 +466,7 @@ fn write_repeats(
     }
     let file = std::fs::File::create(&r.output).with_context(|| format!("creating {}", r.output))?;
     let mut w: Box<dyn std::io::Write> = if r.output.ends_with(".gz") {
-        Box::new(pasta::bgzf::io::Writer::new(file))
+        Box::new(lrpipe_reads::bgzf_out::writer(file))
     } else {
         Box::new(std::io::BufWriter::new(file))
     };
@@ -611,7 +611,7 @@ pub(crate) fn write_vcf(path: &str, header: &str, records: &[String]) -> Result<
         out.flush()?;
         return Ok(());
     }
-    let mut out = pasta::bgzf::io::Writer::new(std::io::BufWriter::new(file));
+    let mut out = lrpipe_reads::bgzf_out::writer(std::io::BufWriter::new(file));
     out.write_all(header.as_bytes())?;
     for r in records {
         out.write_all(r.as_bytes())?;

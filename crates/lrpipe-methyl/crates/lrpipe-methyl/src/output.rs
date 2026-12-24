@@ -6,7 +6,8 @@ use std::io::{self, BufWriter, Write};
 use std::num::NonZero;
 use std::path::Path;
 
-use pasta::bgzf::io::MultithreadedWriter;
+use lrpipe_reads::bgzf_out::LEVEL;
+use pasta::bgzf::io::{MultithreadedWriter, multithreaded_writer};
 
 /// Threads compressing a BGZF output.
 const BGZF_THREADS: usize = 4;
@@ -45,7 +46,12 @@ impl Output {
         let file = File::create(path)?;
         Ok(if path.extension().is_some_and(|e| e == "gz") {
             let threads = NonZero::new(BGZF_THREADS).expect("a positive count");
-            Output::Bgzf(MultithreadedWriter::with_worker_count(threads, file))
+            Output::Bgzf(
+                multithreaded_writer::Builder::default()
+                    .set_worker_count(threads)
+                    .set_compression_level(LEVEL)
+                    .build_from_writer(file),
+            )
         } else {
             Output::Plain(BufWriter::with_capacity(1 << 20, file))
         })

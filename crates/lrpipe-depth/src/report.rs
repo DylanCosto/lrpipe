@@ -248,7 +248,7 @@ struct IndexedBed {
 impl IndexedBed {
     fn create(path: PathBuf, levels: u8) -> Result<Self> {
         let file = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
-        let writer = bgzf::io::Writer::new(BufWriter::new(file));
+        let writer = lrpipe_reads::bgzf_out::writer(BufWriter::new(file));
         let indexer = csi::binning_index::Indexer::new(14, levels).context("contig too long to index")?;
         Ok(IndexedBed { path, writer, indexer, names: Vec::new() })
     }

@@ -30,6 +30,10 @@
 - lrpipe-sv `--bnd-chromosomes-only` leaves out breakends whose mate is on an unplaced, alternate or
   decoy contig. Off by default.
 - lrpipe-sv `--id-prefix` sets what record IDs start with, still `Sniffles2.` by default.
+- pasta moves to 0.12.0 (`a42de80`), from 0.9.1, and with it zflate to 1.2.0, from 1.0.0. The crate
+  is now the package `pasta-hts`. BGZF and CRAM are decompressed faster, and more malformed BAM and
+  CRAM files are errors instead of panics or very large allocations. pasta's default BGZF level is
+  now 1; the VCF, BED and bedMethyl files and the merged BAMs that lrpipe writes stay at level 5.
 
 ## 0.3.1
 

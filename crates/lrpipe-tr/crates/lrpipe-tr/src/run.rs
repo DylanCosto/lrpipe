@@ -183,7 +183,7 @@ pub fn run(job: &Job, loci: &[Locus], opts: &RunOptions) -> Result<Summary, Erro
     let file = File::create(out).map_err(Error::io(out))?;
     let header = vcf::header(&contigs, &job.sample);
     if out.extension().is_some_and(|e| e == "gz") {
-        let mut w = pasta::bgzf::io::Writer::new(std::io::BufWriter::new(file));
+        let mut w = lrpipe_reads::bgzf_out::writer(std::io::BufWriter::new(file));
         w.write_all(header.as_bytes()).map_err(Error::io(out))?;
         w.write_all(text.as_bytes()).map_err(Error::io(out))?;
         w.finish().and_then(|mut f| f.flush()).map_err(Error::io(out))?;
