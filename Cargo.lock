@@ -1234,7 +1234,7 @@ dependencies = [
  "lrpipe-sv",
  "lrpipe-tr",
  "md-5",
- "pasta",
+ "pasta-hts",
  "pprof",
  "ratatui",
  "serde",
@@ -1255,7 +1255,7 @@ dependencies = [
  "flate2",
  "lrpipe-reads",
  "md-5",
- "pasta",
+ "pasta-hts",
  "pynum",
  "serde_json",
  "sha2 0.10.9",
@@ -1289,7 +1289,7 @@ dependencies = [
  "clap",
  "flate2",
  "lrpipe-reads",
- "pasta",
+ "pasta-hts",
  "sha2 0.10.9",
 ]
 
@@ -1300,7 +1300,7 @@ dependencies = [
  "anyhow",
  "clap",
  "lrpipe-reads",
- "pasta",
+ "pasta-hts",
  "thiserror 2.0.21",
 ]
 
@@ -1320,7 +1320,7 @@ dependencies = [
  "lzma-rust2",
  "md-5",
  "mimalloc",
- "pasta",
+ "pasta-hts",
  "pprof",
  "rayon",
 ]
@@ -1330,7 +1330,7 @@ name = "lrpipe-reads"
 version = "0.3.1"
 dependencies = [
  "flate2",
- "pasta",
+ "pasta-hts",
  "thiserror 2.0.21",
 ]
 
@@ -1347,7 +1347,7 @@ dependencies = [
  "lrpipe-reads",
  "ndarray",
  "ndarray-npy",
- "pasta",
+ "pasta-hts",
  "pprof",
  "rayon",
  "serde_json",
@@ -1378,7 +1378,7 @@ dependencies = [
  "lrpipe-tr",
  "memchr",
  "num-bigint 0.5.1",
- "pasta",
+ "pasta-hts",
  "rayon",
  "serde_json",
 ]
@@ -1391,7 +1391,7 @@ dependencies = [
  "clap",
  "flate2",
  "lrpipe-reads",
- "pasta",
+ "pasta-hts",
  "thiserror 2.0.21",
 ]
 
@@ -1721,9 +1721,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "pasta"
-version = "0.9.1"
-source = "git+https://github.com/DylanCosto/pasta?rev=3050cd1a47cad015fe1aa77c761f12459da04f73#3050cd1a47cad015fe1aa77c761f12459da04f73"
+name = "pasta-hts"
+version = "0.12.0"
+source = "git+https://github.com/DylanCosto/pasta?rev=a42de803e902f689a0f53a915cfe7591c99055cb#a42de803e902f689a0f53a915cfe7591c99055cb"
 dependencies = [
  "bit-vec",
  "bitflags 2.13.2",
@@ -2325,12 +2325,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "simd-adler32"
-version = "0.3.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
-
-[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2358,7 +2352,7 @@ version = "0.3.1"
 dependencies = [
  "lrpipe-reads",
  "md-5",
- "pasta",
+ "pasta-hts",
  "snv-infer",
  "snv-ssw",
  "thiserror 2.0.21",
@@ -2381,7 +2375,7 @@ name = "snv-hts"
 version = "0.3.1"
 dependencies = [
  "lrpipe-reads",
- "pasta",
+ "pasta-hts",
  "thiserror 2.0.21",
 ]
 
@@ -2409,7 +2403,7 @@ dependencies = [
  "flate2",
  "log",
  "lrpipe-reads",
- "pasta",
+ "pasta-hts",
  "rayon",
  "snv-call",
  "snv-hts",
@@ -2440,7 +2434,7 @@ name = "snv-pileup"
 version = "0.3.1"
 dependencies = [
  "flate2",
- "pasta",
+ "pasta-hts",
  "snv-hts",
  "thiserror 2.0.21",
 ]
@@ -3053,12 +3047,9 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zflate"
-version = "1.0.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f39b7883ef8cfe2e491f09b5f8db624cb3b55d829da220d89753155ab12e6bdf"
-dependencies = [
- "simd-adler32",
-]
+checksum = "7bc2d23631af6fbddb95e69afc97ce3326647f7cf85bfd485b860cd1b2f6e335"
 
 [[package]]
 name = "zlib-rs"

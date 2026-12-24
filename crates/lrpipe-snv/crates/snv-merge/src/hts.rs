@@ -4,8 +4,8 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write as _};
 use std::path::{Path, PathBuf};
 
+use lrpipe_reads::bgzf_out::LEVEL;
 use pasta::bgzf::io::raw::{self, EOF_MARKER};
-use pasta::bgzf::io::writer::CompressionLevel;
 use rayon::prelude::*;
 
 use crate::Error;
@@ -68,7 +68,7 @@ impl BgzfWriter {
             .par_iter()
             .map(|block| {
                 let mut frame = Vec::new();
-                raw::deflate_frame(block, CompressionLevel::default(), &mut frame).map(|()| frame)
+                raw::deflate_frame(block, LEVEL, &mut frame).map(|()| frame)
             })
             .collect::<io::Result<Vec<Vec<u8>>>>()?;
         for frame in frames {

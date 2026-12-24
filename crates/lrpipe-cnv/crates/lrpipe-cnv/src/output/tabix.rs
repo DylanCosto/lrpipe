@@ -4,7 +4,6 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use pasta::bgzf;
 use pasta::core::Position;
 use pasta::csi::binning_index::index::header::Builder;
 use pasta::csi::binning_index::index::reference_sequence::bin::Chunk;
@@ -31,7 +30,7 @@ pub(crate) enum Preset {
 /// tabix index at `path.tbi`.
 pub(crate) fn write(path: &Path, header: &str, lines: &[Line], preset: Preset) -> Result<(), Error> {
     let file = File::create(path).map_err(Error::io(path))?;
-    let mut writer = bgzf::io::Writer::new(BufWriter::new(file));
+    let mut writer = lrpipe_reads::bgzf_out::writer(BufWriter::new(file));
     writer.write_all(header.as_bytes()).map_err(Error::io(path))?;
     let mut indexer = pasta::tabix::index::Indexer::default();
     indexer.set_header(match preset {

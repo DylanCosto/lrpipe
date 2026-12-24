@@ -15,6 +15,7 @@
 //! far a tool has got to `lrpipe run`'s display. [`version`] is what the programs call themselves.
 
 pub mod bam_index;
+pub mod bgzf_out;
 pub mod haplotags;
 pub mod par;
 pub mod progress;
