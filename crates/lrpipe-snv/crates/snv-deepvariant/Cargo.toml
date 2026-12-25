@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 lrpipe-reads.workspace = true
 pasta.workspace = true
+rayon.workspace = true
 snv-ssw.workspace = true
 thiserror.workspace = true
 

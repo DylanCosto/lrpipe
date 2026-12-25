@@ -2359,6 +2359,7 @@ dependencies = [
  "lrpipe-reads",
  "md-5",
  "pasta",
+ "rayon",
  "snv-infer",
  "snv-ssw",
  "thiserror 2.0.21",
