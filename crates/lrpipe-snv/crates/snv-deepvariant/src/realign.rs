@@ -1,6 +1,7 @@
 //! Aligns reads to a haplotype, as DeepVariant does before it draws them against a candidate's
 //! alternate allele: `FastPassAligner` with one haplotype, which is also its reference.
 
+use rayon::prelude::*;
 use snv_ssw::{Aligner, LocalAlignment};
 
 use crate::reads::{CigarOp, OpKind};
@@ -10,6 +11,14 @@ const SEED: usize = 32;
 
 /// Mismatches a gapless alignment may have.
 const MAX_MISMATCHES: u32 = 2;
+
+/// Pairs of a read's and the haplotype's bases from which on aligning them is shared among threads,
+/// some hundredths of a second's work. Beside a deletion of 17,000 bases in a crowded repeat, one
+/// candidate's reads have taken one thread minutes.
+const MUCH: usize = 1 << 26;
+
+/// The reads a thread then takes at a time: twice what the aligner does at once.
+const TOGETHER: usize = 8;
 
 /// A haplotype reads are aligned to.
 #[derive(Debug)]
@@ -44,9 +53,28 @@ impl Haplotype {
         &self.bases
     }
 
-    /// Aligns each of `reads`, given their bases in upper case.
+    /// Aligns each of `reads`, given their bases in upper case; many long ones on the threads of
+    /// the pool this is called in, which changes nothing about where they lie.
     #[must_use]
     pub fn place(&self, reads: &[&[u8]]) -> Vec<Placement> {
+        let bases: usize = reads.iter().map(|read| read.len()).sum();
+        if bases.saturating_mul(self.bases.len()) < MUCH {
+            return self.place_here(reads);
+        }
+        // Reads of like length are aligned together.
+        let mut order: Vec<usize> = (0..reads.len()).collect();
+        order.sort_by_key(|&i| reads[i].len());
+        let place = |some: &[usize]| {
+            let those: Vec<&[u8]> = some.iter().map(|&i| reads[i]).collect();
+            some.iter().copied().zip(self.place_here(&those)).collect::<Vec<_>>()
+        };
+        let mut placed: Vec<(usize, Placement)> = order.par_chunks(TOGETHER).flat_map_iter(place).collect();
+        placed.sort_unstable_by_key(|&(i, _)| i);
+        placed.into_iter().map(|(_, placement)| placement).collect()
+    }
+
+    /// [`Self::place`] on this thread.
+    fn place_here(&self, reads: &[&[u8]]) -> Vec<Placement> {
         let gapless: Vec<Option<usize>> = reads.iter().map(|read| self.place_gapless(read)).collect();
         let others: Vec<&[u8]> =
             reads.iter().zip(&gapless).filter(|(_, at)| at.is_none()).map(|(read, _)| *read).collect();
@@ -241,4 +269,39 @@ fn to_reference(alignment: &LocalAlignment, read_len: u32, mut left: u32) -> Opt
         }
     }
     (unfinished.is_none() && ops.next().is_none()).then_some(merged.ops)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reads::tests::contig;
+
+    #[test]
+    fn many_long_reads_lie_where_each_lies_alone() {
+        let bases = contig(3000);
+        // Pieces of the haplotype, some with a deletion, an insertion or bases of their own.
+        let reads: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                let mut read = bases[i * 7..bases.len() - i * 11].to_vec();
+                match i % 4 {
+                    1 => drop(read.drain(900..900 + 5 * i)),
+                    2 => drop(read.splice(1200..1200, bases[..3 * i].to_vec())),
+                    3 => read[..200].reverse(),
+                    _ => {}
+                }
+                read
+            })
+            .chain([b"ACGT".to_vec(), Vec::new()])
+            .collect();
+        let reads: Vec<&[u8]> = reads.iter().map(Vec::as_slice).collect();
+        let haplotype = Haplotype::new(bases);
+        assert!(
+            reads.iter().map(|read| read.len()).sum::<usize>() * haplotype.bases().len() >= MUCH,
+            "enough to share"
+        );
+        let alone: Vec<Placement> = reads.iter().flat_map(|&read| haplotype.place_here(&[read])).collect();
+        assert_eq!(haplotype.place(&reads), alone);
+        assert!(alone.iter().any(|place| matches!(place, Placement::At(_, ops) if ops.len() > 1)), "gaps too");
+        assert_eq!(alone.last(), Some(&Placement::Nowhere));
+    }
 }
