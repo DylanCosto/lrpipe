@@ -166,7 +166,7 @@ To install just the `lrpipe` command from the GitHub tag, use Rust 1.91 or later
 and a C compiler. This does not install bonefish or the standalone tools.
 
 ```bash
-cargo install --locked --git https://github.com/DylanCosto/lrpipe --tag v0.3.1 lrpipe
+cargo install --locked --git https://github.com/DylanCosto/lrpipe --tag v0.4.0 lrpipe
 lrpipe --version
 ```
 
@@ -179,7 +179,7 @@ cargo build --release --features metal        # with Apple GPU support (macOS)
 ```
 
 `LRPIPE_BUILD_LABEL=LABEL` before the command gives a build a label that tells it from the release
-of the same version: `lrpipe --version` and the manifests of its runs say `0.3.1+LABEL`.
+of the same version: `lrpipe --version` and the manifests of its runs say `0.4.0+LABEL`.
 
 ## License
 

@@ -2,7 +2,7 @@
 
 lrpipe-snv is released with lrpipe, under its version, since it joined lrpipe.
 
-## Unreleased
+## 0.4.0
 
 - `--caller deepvariant` calls PacBio HiFi reads as DeepVariant 1.10.0 does, with DeepVariant's own
   networks, on the CPU or an NVIDIA GPU ([README](README.md#deepvariant)). `--caller clair3` is the
